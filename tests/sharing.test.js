@@ -166,3 +166,101 @@ test('Phase 7: Web Share Target manifest configuration matches requirements', ()
   assert.ok(shareTargetConfig.params.files[0].accept.includes('.wav'));
 });
 
+// 6. Strict Chromium Web Share API Level 2 Allowlist Simulation (from FILE_TYPES.md)
+const CHROMIUM_WEB_SHARE_ALLOWLIST = new Map([
+  ['.mp3', ['audio/mpeg', 'audio/mp3']],
+  ['.m4a', ['audio/x-m4a']],
+  ['.wav', ['audio/wav']],
+  ['.ogg', ['audio/ogg']],
+  ['.oga', ['audio/ogg']],
+  ['.opus', ['audio/opus', 'audio/ogg']],
+  ['.flac', ['audio/flac']],
+  ['.weba', ['audio/webm']],
+]);
+
+function strictChromiumCanShare({ files }) {
+  if (!Array.isArray(files) || files.length === 0) return false;
+  return files.every((f) => {
+    const extMatch = f.name.toLowerCase().match(/(\.[a-z0-9]+)$/);
+    const ext = extMatch ? extMatch[1] : '';
+    const allowedMimes = CHROMIUM_WEB_SHARE_ALLOWLIST.get(ext);
+    return Boolean(allowedMimes && allowedMimes.includes(f.type));
+  });
+}
+
+const EXTENSION_MIME_CANDIDATES = {
+  '.mp3': ['audio/mpeg', 'audio/mp3'],
+  '.m4a': ['audio/x-m4a', 'audio/m4a', 'audio/mp4'],
+  '.wav': ['audio/wav', 'audio/x-wav', 'audio/wave'],
+  '.ogg': ['audio/ogg', 'application/ogg'],
+  '.oga': ['audio/ogg', 'application/ogg'],
+  '.opus': ['audio/ogg', 'audio/opus'],
+  '.flac': ['audio/flac', 'audio/x-flac'],
+  '.weba': ['audio/webm'],
+  '.webm': ['audio/webm', 'video/webm'],
+  '.aac': ['audio/aac', 'audio/x-aac', 'audio/mp4'],
+};
+
+function buildShareCandidatesSim(originalFilename, songFileType) {
+  const extMatch = originalFilename.toLowerCase().match(/(\.[a-z0-9]+)$/);
+  const ext = extMatch ? extMatch[1] : '.mp3';
+  const baseName = originalFilename.slice(0, originalFilename.length - ext.length);
+  const mimes = new Set([...(EXTENSION_MIME_CANDIDATES[ext] || []), songFileType].filter(Boolean));
+  const candidates = [];
+  for (const type of mimes) {
+    candidates.push({ name: `${baseName}${ext}`, type });
+  }
+  if (ext === '.opus' || ext === '.oga') candidates.push({ name: `${baseName}.ogg`, type: 'audio/ogg' });
+  if (ext === '.webm') candidates.push({ name: `${baseName}.weba`, type: 'audio/webm' });
+  if (ext === '.mp4') candidates.push({ name: `${baseName}.m4a`, type: 'audio/x-m4a' });
+  return candidates;
+}
+
+test('Outgoing Audio Share: Normalizes non-MP3 MIME types (.m4a audio/mp4, .wav audio/x-wav, .flac audio/x-flac, .opus) to pass Chromium allowlist', () => {
+  // Real-world Ganesha Pancharatna case: WhatsApp .m4a arrives with audio/mp4, which Chromium strict canShare rejects
+  assert.equal(
+    strictChromiumCanShare({ files: [{ name: 'AUD-20260815-WA0010.m4a', type: 'audio/mp4' }] }),
+    false
+  );
+
+  // Normalized candidate builder puts audio/x-m4a first so Chromium accepts it natively
+  const m4aMatch = buildShareCandidatesSim('AUD-20260815-WA0010.m4a', 'audio/mp4').find((c) =>
+    strictChromiumCanShare({ files: [c] })
+  );
+  assert.deepEqual(m4aMatch, { name: 'AUD-20260815-WA0010.m4a', type: 'audio/x-m4a' });
+
+  // .wav imported as audio/x-wav resolves to audio/wav
+  const wavMatch = buildShareCandidatesSim('talam_practice.wav', 'audio/x-wav').find((c) =>
+    strictChromiumCanShare({ files: [c] })
+  );
+  assert.deepEqual(wavMatch, { name: 'talam_practice.wav', type: 'audio/wav' });
+
+  // .flac imported as audio/x-flac resolves to audio/flac
+  const flacMatch = buildShareCandidatesSim('varnam_studio.flac', 'audio/x-flac').find((c) =>
+    strictChromiumCanShare({ files: [c] })
+  );
+  assert.deepEqual(flacMatch, { name: 'varnam_studio.flac', type: 'audio/flac' });
+
+  // .webm audio maps to .weba + audio/webm
+  const webmMatch = buildShareCandidatesSim('clip.webm', 'audio/webm').find((c) =>
+    strictChromiumCanShare({ files: [c] })
+  );
+  assert.deepEqual(webmMatch, { name: 'clip.weba', type: 'audio/webm' });
+
+  // .opus voice note maps cleanly to audio/ogg
+  const opusMatch = buildShareCandidatesSim('voice_note.opus', 'application/ogg').find((c) =>
+    strictChromiumCanShare({ files: [c] })
+  );
+  assert.deepEqual(opusMatch, { name: 'voice_note.opus', type: 'audio/ogg' });
+
+  // Unlisted format like .aac cannot pass Chromium's raw allowlist, confirming WAV transcode probe is needed
+  const aacRawMatch = buildShareCandidatesSim('Aalokaye.aac', 'audio/aac').find((c) =>
+    strictChromiumCanShare({ files: [c] })
+  );
+  assert.equal(aacRawMatch, undefined);
+  assert.equal(
+    strictChromiumCanShare({ files: [{ name: 'Aalokaye.wav', type: 'audio/wav' }] }),
+    true
+  );
+});
+

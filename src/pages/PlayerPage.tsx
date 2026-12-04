@@ -22,7 +22,8 @@ import {
 import { Song, AppView } from '../types';
 import { Badge } from '../components/ui/Badge';
 import { formatDuration, cn } from '../utils';
-import { shareSongAudio } from '../services/audioShare';
+import { useAudioShare } from '../hooks/useAudioShare';
+import { ShareReadyModal } from '../components/pwa/ShareReadyModal';
 
 export interface PlayerPageProps {
   song: Song | null;
@@ -71,6 +72,8 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
   onDownloadSong,
   onRemoveOfflineDownload,
 }) => {
+  const audioShare = useAudioShare();
+
   if (!song) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
@@ -360,14 +363,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
 
           {/* Share actual audio file */}
           <button
-            onClick={async () => {
-              const res = await shareSongAudio(song);
-              if (res.fallbackDownloaded) {
-                alert(`Direct native file sharing is not supported by your current browser. We downloaded "${song.title}" to your device instead so you can send it via WhatsApp or Files.`);
-              } else if (!res.success && res.error && res.error !== 'Share was dismissed.') {
-                alert(res.error);
-              }
-            }}
+            onClick={() => audioShare.triggerShare(song)}
             className="w-9 h-9 rounded-xl flex items-center justify-center text-charcoal-muted hover:text-charcoal hover:bg-canvas-subtle transition-colors"
             title="Share audio track"
           >
@@ -375,6 +371,15 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
           </button>
         </div>
       </div>
+
+      <ShareReadyModal
+        pendingShare={audioShare.pendingShare}
+        isPreparing={audioShare.isPreparingShare}
+        preparingSongTitle={audioShare.preparingSongTitle}
+        onConfirmShare={audioShare.confirmPreparedShare}
+        onDownloadInstead={audioShare.downloadPreparedShare}
+        onClose={audioShare.cancelPendingShare}
+      />
     </div>
   );
 };

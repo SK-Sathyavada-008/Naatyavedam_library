@@ -1,19 +1,39 @@
 import type { Song, DanceCategory } from '../types/index.ts';
 import { saveSongWithBlob } from './db.ts';
 
-const SUPPORTED_EXTENSIONS = ['.mp3', '.m4a', '.wav', '.aac', '.ogg', '.opus', '.flac'];
+const SUPPORTED_EXTENSIONS = [
+  '.mp3',
+  '.m4a',
+  '.wav',
+  '.aac',
+  '.ogg',
+  '.oga',
+  '.opus',
+  '.flac',
+  '.weba',
+  '.webm',
+  '.amr',
+  '.3gp',
+];
 const SUPPORTED_MIME_TYPES = [
   'audio/mpeg',
   'audio/mp3',
   'audio/mp4',
+  'audio/m4a',
   'audio/x-m4a',
   'audio/aac',
+  'audio/x-aac',
   'audio/wav',
   'audio/x-wav',
   'audio/wave',
   'audio/ogg',
+  'application/ogg',
   'audio/opus',
   'audio/flac',
+  'audio/x-flac',
+  'audio/webm',
+  'audio/amr',
+  'audio/3gpp',
 ];
 
 /**

@@ -38,7 +38,8 @@ import { Badge } from '../components/ui/Badge';
 import { Modal } from '../components/ui/Modal';
 import { HighlightedText } from '../components/ui/HighlightedText';
 import { searchSongsFuzzy, type SearchResult } from '../services/fuzzySearch';
-import { shareSongAudio } from '../services/audioShare';
+import { useAudioShare } from '../hooks/useAudioShare';
+import { ShareReadyModal } from '../components/pwa/ShareReadyModal';
 import { InstallBanner } from '../components/pwa/InstallBanner';
 import { formatDuration, cn } from '../utils';
 
@@ -109,6 +110,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [filterFavoritesOnly, setFilterFavoritesOnly] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [sortBy, setSortBy] = useState<SortOption>('recent');
+  const audioShare = useAudioShare();
 
   // Multi-select state
   const [isSelectMode, setIsSelectMode] = useState<boolean>(false);
@@ -1010,12 +1012,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
               onClick={async () => {
                 const target = selectedSongForMenu;
                 setSelectedSongForMenu(null);
-                const res = await shareSongAudio(target);
-                if (res.fallbackDownloaded) {
-                  alert(`Direct file sharing is not supported by your current browser. We downloaded "${target.title}" to your device instead so you can send it via WhatsApp or Files.`);
-                } else if (!res.success && res.error && res.error !== 'Share was dismissed.') {
-                  alert(res.error);
-                }
+                await audioShare.triggerShare(target);
               }}
               className="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-canvas-subtle text-left text-sm font-medium text-charcoal transition-colors"
             >
@@ -1142,6 +1139,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           </div>
         </Modal>
       )}
+
+      <ShareReadyModal
+        pendingShare={audioShare.pendingShare}
+        isPreparing={audioShare.isPreparingShare}
+        preparingSongTitle={audioShare.preparingSongTitle}
+        onConfirmShare={audioShare.confirmPreparedShare}
+        onDownloadInstead={audioShare.downloadPreparedShare}
+        onClose={audioShare.cancelPendingShare}
+      />
     </div>
   );
 };
