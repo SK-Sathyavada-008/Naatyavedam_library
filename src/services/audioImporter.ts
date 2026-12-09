@@ -136,21 +136,10 @@ export function deriveDisplayTitle(fileName: string): string {
 }
 
 /**
- * Guess dance category from title or filename (Kuchipudi heuristics)
+ * Default flexible tag/category for newly imported Kuchipudi audio without imposing rigid presets.
  */
-export function guessDanceCategory(title: string): DanceCategory {
-  const lower = title.toLowerCase();
-  if (lower.includes('jatiswaram') || lower.includes('jati')) return 'Jatiswaram';
-  if (lower.includes('shabdam') || lower.includes('sabdam')) return 'Shabdam';
-  if (lower.includes('varnam')) return 'Varnam';
-  if (lower.includes('tarangam') || lower.includes('tharangam')) return 'Tarangam';
-  if (lower.includes('thillana') || lower.includes('tillana')) return 'Thillana';
-  if (lower.includes('pushpanjali') || lower.includes('anjali')) return 'Pushpanjali';
-  if (lower.includes('keerthanam') || lower.includes('kirtan')) return 'Keerthanam';
-  if (lower.includes('slokam') || lower.includes('shlokam')) return 'Slokam';
-  if (lower.includes('talam') || lower.includes('practice') || lower.includes('korvai'))
-    return 'Practice / Talam';
-  return 'Other';
+export function guessDanceCategory(_title: string): DanceCategory {
+  return 'General';
 }
 
 export interface ImportResult {

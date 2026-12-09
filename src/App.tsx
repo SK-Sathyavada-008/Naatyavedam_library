@@ -35,6 +35,8 @@ import {
   cloudRenameSong,
   cloudSoftDeleteSong,
   cloudRestoreSong,
+  cloudPermanentlyDeleteSong,
+  syncFavoriteToCloud,
   fetchSharedCloudLibrary,
   fetchCloudRecoveryBin,
   fetchSharedActivityLogs,
@@ -49,7 +51,6 @@ import {
   subscribeToSyncState,
   getSyncState,
 } from './services/syncManager';
-import { supabase } from './lib/supabase';
 import { importAudioFiles } from './services/audioImporter';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { revalidateSession, signOutUser } from './services/auth';
@@ -526,9 +527,9 @@ export const App: React.FC = () => {
     }
     await refreshLibraryFromDB();
 
-    // If currently playing, update player's song reference
+    // Update currently playing track metadata without restarting audio playback
     if (player.currentSong?.id === songId) {
-      player.playSong({ ...player.currentSong, title: newTitle });
+      player.updateCurrentSongMetadata(songId, { title: newTitle });
     }
   };
 
@@ -641,68 +642,84 @@ export const App: React.FC = () => {
     return res;
   };
 
-  // Permanent Delete Song - STRICTLY TEACHER ONLY
-  const handlePermanentlyDeleteSong = async (songId: string) => {
-    if (user?.role !== 'TEACHER') {
-      alert('Unauthorized: Only the dance teacher can permanently delete songs from the repertoire.');
-      return;
+  // Permanent Delete Song - Allowed for both Teacher and Approved Students (Library Admins)
+  const handlePermanentlyDeleteSong = async (
+    songId: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (!user || user.status !== 'APPROVED') {
+      const err = 'Unauthorized: Only approved members can permanently delete songs.';
+      alert(err);
+      return { success: false, error: err };
     }
 
     const target = deletedSongs.find((s) => s.id === songId);
-    if (!target) return;
-
-    if (player.currentSong?.id === songId) {
-      player.pause();
+    if (!target) {
+      return { success: false, error: 'Song not found in Recovery Bin.' };
     }
 
-    await deleteLocalSong(songId, false);
-    await refreshLibraryFromDB();
+    const res = await cloudPermanentlyDeleteSong(target, user);
+    if (!res.success) {
+      alert(res.error || 'Could not permanently delete song.');
+      return { success: false, error: res.error };
+    }
+
+    player.stopIfCurrentSong(songId);
+    await refreshLibraryFromDB(user);
+    return { success: true };
   };
 
-  // Empty Recovery Bin - STRICTLY TEACHER ONLY
+  // Empty Recovery Bin - Allowed for both Teacher and Approved Students (Library Admins)
   const handleEmptyRecoveryBin = async () => {
-    if (user?.role !== 'TEACHER') {
-      alert('Unauthorized: Only the dance teacher can empty the recovery bin.');
+    if (!user || user.status !== 'APPROVED') {
+      alert('Unauthorized: Only approved members can empty the recovery bin.');
       return;
     }
 
-    const ids = deletedSongs.map((s) => s.id);
-    if (ids.length === 0) return;
+    if (deletedSongs.length === 0) return;
 
-    await bulkDeleteSongs(ids, false);
-    await refreshLibraryFromDB();
+    const blockedNames: string[] = [];
+    for (const song of deletedSongs) {
+      const res = await cloudPermanentlyDeleteSong(song, user);
+      if (res.success) {
+        player.stopIfCurrentSong(song.id);
+      } else {
+        blockedNames.push(song.title);
+      }
+    }
+
+    await refreshLibraryFromDB(user);
+
+    if (blockedNames.length > 0) {
+      alert(
+        `Could not permanently delete ${blockedNames.length} song(s) (${blockedNames.join(
+          ', '
+        )}) because they are still used in active dance programs. Remove them from those programs first.`
+      );
+    }
   };
 
-  // Toggle favorite (Offline-first with cloud user_favorites sync)
+  // Toggle favorite (Offline-first with resilient cloud user_favorites sync)
   const handleToggleFavorite = async (songId: string) => {
     const target = songs.find((s) => s.id === songId);
     if (!target) return;
     const newStatus = !target.isFavorite;
 
+    // 1. Instant optimistic UI & player metadata update (without interrupting audio playback)
+    setSongs((prev) => prev.map((s) => (s.id === songId ? { ...s, isFavorite: newStatus } : s)));
+    player.updateCurrentSongMetadata(songId, { isFavorite: newStatus });
+
+    // 2. Persist locally in IndexedDB
     await toggleSongFavorite(songId);
 
-    if (navigator.onLine && user && user.status === 'APPROVED') {
-      try {
-        if (newStatus) {
-          await supabase.from('user_favorites').upsert({ user_id: user.id, song_id: songId });
-        } else {
-          await supabase.from('user_favorites').delete().eq('user_id', user.id).eq('song_id', songId);
-        }
-      } catch (err) {
-        console.warn('[Favorites] Cloud sync error:', err);
+    // 3. Synchronize with cloud (or queue for sync if offline / sync fails)
+    if (user && user.status === 'APPROVED') {
+      const favRes = await syncFavoriteToCloud(songId, newStatus, user);
+      if (!favRes.synced) {
+        await queueOfflineOperation('FAVORITE', songId, { isFavorite: newStatus });
       }
-    } else if (user && user.status === 'APPROVED') {
-      await queueOfflineOperation('FAVORITE', songId, { isFavorite: newStatus });
     }
 
-    await refreshLibraryFromDB();
-
-    if (player.currentSong?.id === songId) {
-      player.playSong({
-        ...player.currentSong,
-        isFavorite: newStatus,
-      });
-    }
+    await refreshLibraryFromDB(user);
   };
 
   // Bulk Delete (Moves to Recovery Bin)
@@ -711,27 +728,47 @@ export const App: React.FC = () => {
     if (player.currentSong && songIds.includes(player.currentSong.id)) {
       player.pause();
     }
-    await bulkDeleteSongs(songIds, true);
-    await refreshLibraryFromDB();
 
-    const newLog: ActivityLogEntry = {
-      id: `act-${Date.now()}`,
-      action: 'DELETE',
-      songId: songIds[0],
-      songTitle: `${songIds.length} songs`,
-      performedBy: user?.id || 'local',
-      performedByName: user?.fullName || 'User',
-      timestamp: new Date().toISOString(),
-      details: `Moved ${songIds.length} songs to Recovery Bin`,
-    };
-    setActivityLogs((prev) => [newLog, ...prev]);
+    if (navigator.onLine && user && user.status === 'APPROVED') {
+      for (const id of songIds) {
+        await cloudSoftDeleteSong(id, user);
+      }
+    } else {
+      await bulkDeleteSongs(songIds, true);
+      if (user && user.status === 'APPROVED') {
+        for (const id of songIds) {
+          const t = songs.find((s) => s.id === id);
+          await queueOfflineOperation('DELETE', id, { title: t?.title || 'Song' });
+        }
+      }
+    }
+
+    await refreshLibraryFromDB(user);
   };
 
   // Bulk Favorite / Unfavorite
   const handleBulkFavorite = async (songIds: string[], shouldFavorite: boolean) => {
     if (songIds.length === 0) return;
+
+    setSongs((prev) =>
+      prev.map((s) => (songIds.includes(s.id) ? { ...s, isFavorite: shouldFavorite } : s))
+    );
+    for (const id of songIds) {
+      player.updateCurrentSongMetadata(id, { isFavorite: shouldFavorite });
+    }
+
     await bulkFavoriteSongs(songIds, shouldFavorite);
-    await refreshLibraryFromDB();
+
+    if (user && user.status === 'APPROVED') {
+      for (const id of songIds) {
+        const favRes = await syncFavoriteToCloud(id, shouldFavorite, user);
+        if (!favRes.synced) {
+          await queueOfflineOperation('FAVORITE', id, { isFavorite: shouldFavorite });
+        }
+      }
+    }
+
+    await refreshLibraryFromDB(user);
   };
 
   if (!isDbInitialized) {

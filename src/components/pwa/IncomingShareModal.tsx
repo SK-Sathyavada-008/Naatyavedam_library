@@ -5,7 +5,7 @@ import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { Badge } from '../ui/Badge';
 import type { DanceCategory } from '../../types';
-import { deriveDisplayTitle, guessDanceCategory, isSupportedAudioFile } from '../../services/audioImporter';
+import { deriveDisplayTitle, isSupportedAudioFile } from '../../services/audioImporter';
 
 export interface IncomingShareItem {
   id: string;
@@ -22,35 +22,20 @@ export interface IncomingShareModalProps {
   onCancel: () => void;
 }
 
-const CATEGORIES: DanceCategory[] = [
-  'Pushpanjali',
-  'Jatiswaram',
-  'Shabdam',
-  'Varnam',
-  'Keerthanam',
-  'Tarangam',
-  'Thillana',
-  'Slokam',
-  'Practice / Talam',
-  'Other',
-];
-
 export const IncomingShareModal: React.FC<IncomingShareModalProps> = ({
   isOpen,
   items,
   onConfirmImport,
   onCancel,
 }) => {
-  // State for editable titles and categories
   const [editedMetadata, setEditedMetadata] = useState<
     Record<string, { title: string; category: DanceCategory }>
   >(() => {
     const initial: Record<string, { title: string; category: DanceCategory }> = {};
     for (const item of items) {
-      const derived = deriveDisplayTitle(item.name);
       initial[item.id] = {
-        title: derived,
-        category: guessDanceCategory(derived),
+        title: deriveDisplayTitle(item.name),
+        category: '',
       };
     }
     return initial;
@@ -58,14 +43,12 @@ export const IncomingShareModal: React.FC<IncomingShareModalProps> = ({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Update metadata when items change
   React.useEffect(() => {
     const updated: Record<string, { title: string; category: DanceCategory }> = {};
     for (const item of items) {
-      const derived = deriveDisplayTitle(item.name);
       updated[item.id] = {
-        title: derived,
-        category: guessDanceCategory(derived),
+        title: deriveDisplayTitle(item.name),
+        category: '',
       };
     }
     setEditedMetadata(updated);
@@ -96,8 +79,8 @@ export const IncomingShareModal: React.FC<IncomingShareModalProps> = ({
     try {
       const prepared = items.map((item) => ({
         file: item.blob,
-        title: editedMetadata[item.id]?.title || deriveDisplayTitle(item.name),
-        category: editedMetadata[item.id]?.category || 'Other',
+        title: (editedMetadata[item.id]?.title || deriveDisplayTitle(item.name)).trim(),
+        category: (editedMetadata[item.id]?.category || '').trim() || 'General',
       }));
       await onConfirmImport(prepared);
     } finally {
@@ -112,18 +95,18 @@ export const IncomingShareModal: React.FC<IncomingShareModalProps> = ({
       isOpen={isOpen}
       onClose={onCancel}
       title="Shared Music Received"
-      description={`Received ${items.length} audio file${items.length === 1 ? '' : 's'} via Android Share`}
+      description={`Received ${items.length} audio file${items.length === 1 ? '' : 's'}`}
     >
       <div className="space-y-4 py-2">
         <p className="text-xs text-charcoal-muted leading-relaxed">
-          Verify the composition title and dance category before saving to your repertoire.
+          Review the song title before adding to your Kuchipudi music library.
         </p>
 
         <div className="max-h-[50vh] overflow-y-auto space-y-3 pr-1">
           {items.map((item) => {
             const meta = editedMetadata[item.id] || {
               title: deriveDisplayTitle(item.name),
-              category: 'Other',
+              category: '',
             };
             const valid = isSupportedAudioFile(
               item.blob instanceof File ? item.blob : new File([item.blob], item.name, { type: item.type })
@@ -144,12 +127,12 @@ export const IncomingShareModal: React.FC<IncomingShareModalProps> = ({
                         {item.name}
                       </span>
                       <span className="text-[11px] text-charcoal-muted">
-                        {(item.size / 1024 / 1024).toFixed(2)} MB • {item.type || 'audio file'}
+                        {(item.size / 1024 / 1024).toFixed(2)} MB
                       </span>
                     </div>
                   </div>
                   {valid.supported ? (
-                    <Badge variant="sage" size="sm">Valid Audio</Badge>
+                    <Badge variant="sage" size="sm">Ready</Badge>
                   ) : (
                     <Badge variant="warning" size="sm">Warning</Badge>
                   )}
@@ -165,32 +148,27 @@ export const IncomingShareModal: React.FC<IncomingShareModalProps> = ({
                 {/* Title Input */}
                 <div>
                   <label className="text-[11px] font-semibold text-charcoal-muted block mb-1">
-                    Composition Title
+                    Song Title
                   </label>
                   <Input
                     value={meta.title}
                     onChange={(e) => handleTitleChange(item.id, e.target.value)}
-                    placeholder="e.g. Kalyani Jatiswaram"
+                    placeholder="e.g. Aalokaye Sri Baala Krishnam"
                     className="text-xs py-1.5"
                   />
                 </div>
 
-                {/* Dance Category Select */}
+                {/* Flexible Optional Label Input (No fixed Bharatanatyam presets) */}
                 <div>
                   <label className="text-[11px] font-semibold text-charcoal-muted block mb-1">
-                    Kuchipudi Category
+                    Custom Label / Tag (Optional)
                   </label>
-                  <select
+                  <Input
                     value={meta.category}
-                    onChange={(e) => handleCategoryChange(item.id, e.target.value as DanceCategory)}
-                    className="w-full text-xs bg-canvas border border-border text-charcoal rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-sage"
-                  >
-                    {CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(e) => handleCategoryChange(item.id, e.target.value)}
+                    placeholder="e.g. Tarangam, Practice, Recital"
+                    className="text-xs py-1.5"
+                  />
                 </div>
               </div>
             );
@@ -198,24 +176,28 @@ export const IncomingShareModal: React.FC<IncomingShareModalProps> = ({
         </div>
 
         {/* Action Buttons */}
-        <div className="flex gap-2 justify-end pt-2 border-t border-border">
-          <Button variant="secondary" onClick={onCancel} disabled={isSubmitting}>
+        <div className="pt-2 border-t border-border flex items-center justify-end gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onCancel}
+            disabled={isSubmitting}
+          >
             Discard
           </Button>
           <Button
             variant="primary"
+            size="sm"
             onClick={handleConfirm}
             disabled={isSubmitting}
             className="flex items-center gap-1.5"
           >
             {isSubmitting ? (
-              <span>Importing...</span>
+              <div className="w-3.5 h-3.5 border-2 border-canvas border-t-transparent rounded-full animate-spin" />
             ) : (
-              <>
-                <Check className="w-4 h-4" />
-                <span>Save to Repertoire</span>
-              </>
+              <Check className="w-3.5 h-3.5" />
             )}
+            <span>{isSubmitting ? 'Saving...' : 'Save to Library'}</span>
           </Button>
         </div>
       </div>

@@ -182,12 +182,13 @@ export async function deleteLocalSong(songId: string, softDelete = true): Promis
     // Permanent deletion from all tables
     await db.transaction(
       'rw',
-      [db.songs, db.audioBlobs, db.favorites, db.downloadInfo],
+      [db.songs, db.audioBlobs, db.favorites, db.downloadInfo, db.programItems],
       async () => {
         await db.songs.delete(songId);
         await db.audioBlobs.delete(songId);
         await db.favorites.delete(songId);
         await db.downloadInfo.delete(songId);
+        await db.programItems.where('songId').equals(songId).delete();
       }
     );
   }
@@ -211,13 +212,14 @@ export async function bulkDeleteSongs(songIds: string[], softDelete = true): Pro
   } else {
     await db.transaction(
       'rw',
-      [db.songs, db.audioBlobs, db.favorites, db.downloadInfo],
+      [db.songs, db.audioBlobs, db.favorites, db.downloadInfo, db.programItems],
       async () => {
         for (const id of songIds) {
           await db.songs.delete(id);
           await db.audioBlobs.delete(id);
           await db.favorites.delete(id);
           await db.downloadInfo.delete(id);
+          await db.programItems.where('songId').equals(id).delete();
         }
       }
     );
@@ -669,6 +671,89 @@ export async function saveProgramAudioBlob(
     };
     await db.audioBlobs.put(blobRecord);
   });
+}
+
+/**
+ * Fetch all program-specific audio cuts from IndexedDB.
+ */
+export async function getAllLocalProgramAudio(): Promise<ProgramAudio[]> {
+  return await db.programAudio.toArray();
+}
+
+/**
+ * Safely delete a program-specific audio asset only if no other program item references it.
+ */
+export async function deleteProgramAudioIfUnreferenced(
+  programAudioId: string
+): Promise<{ deleted: boolean }> {
+  const remainingRefs = await db.programItems
+    .filter((it) => it.programAudioId === programAudioId)
+    .toArray();
+
+  // Only count references in non-deleted programs
+  const activePrograms = await getLocalPrograms();
+  const activeProgIds = new Set(activePrograms.map((p) => p.id));
+  const hasActiveRef = remainingRefs.some((it) => activeProgIds.has(it.programId));
+
+  if (hasActiveRef) {
+    return { deleted: false };
+  }
+
+  await db.transaction('rw', [db.programAudio, db.audioBlobs], async () => {
+    await db.programAudio.delete(programAudioId);
+    await db.audioBlobs.delete(programAudioId);
+  });
+
+  return { deleted: true };
+}
+
+/**
+ * Inspect whether a library song is still referenced by active programs or shares storage paths.
+ */
+export async function checkLocalSongDeletionReferences(
+  songId: string,
+  storagePath?: string
+): Promise<{
+  activePrograms: Program[];
+  obsoleteProgramItemIds: string[];
+  sharesLocalStoragePath: boolean;
+}> {
+  const allPrograms = await db.programs.toArray();
+  const programMap = new Map(allPrograms.map((p) => [p.id, p]));
+  const items = await db.programItems.where('songId').equals(songId).toArray();
+
+  const activePrograms: Program[] = [];
+  const seenProgIds = new Set<string>();
+  const obsoleteProgramItemIds: string[] = [];
+
+  for (const item of items) {
+    const prog = programMap.get(item.programId);
+    if (prog && !prog.isDeleted) {
+      if (!seenProgIds.has(prog.id)) {
+        seenProgIds.add(prog.id);
+        activePrograms.push(prog);
+      }
+    } else {
+      obsoleteProgramItemIds.push(item.id);
+    }
+  }
+
+  let sharesLocalStoragePath = false;
+  if (storagePath) {
+    const otherSongs = await db.songs
+      .filter((s) => s.id !== songId && s.storagePath === storagePath)
+      .count();
+    const otherProgramAudio = await db.programAudio
+      .filter((pa) => pa.storagePath === storagePath)
+      .count();
+    sharesLocalStoragePath = otherSongs + otherProgramAudio > 0;
+  }
+
+  return {
+    activePrograms,
+    obsoleteProgramItemIds,
+    sharesLocalStoragePath,
+  };
 }
 
 /**

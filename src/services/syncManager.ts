@@ -23,7 +23,9 @@ import {
   cloudRenameSong,
   cloudSoftDeleteSong,
   cloudRestoreSong,
+  syncFavoriteToCloud,
 } from './cloudLibrary';
+import { isValidUUID } from '../utils';
 
 const STORAGE_BUCKET = 'music-library';
 const CHECKPOINT_SETTING_KEY = 'lastSyncCheckpoint';
@@ -69,8 +71,14 @@ export async function queueOfflineOperation(
   songId: string,
   payload: Record<string, unknown>
 ): Promise<PendingOperation> {
+  // Replace previous pending FAVORITE / PERMANENT_DELETE op for the same song so retries stay clean
+  const deterministicId =
+    type === 'FAVORITE' || type === 'PERMANENT_DELETE'
+      ? `op_${type.toLowerCase()}_${songId}`
+      : `op_${type.toLowerCase()}_${songId}_${Date.now()}`;
+
   const op: PendingOperation = {
-    id: `op_${type.toLowerCase()}_${songId}_${Date.now()}`,
+    id: deterministicId,
     type,
     songId,
     payload,
@@ -181,19 +189,39 @@ export async function drainMutationQueue(user: UserProfile): Promise<number> {
 
         case 'FAVORITE': {
           const shouldFavorite = Boolean(op.payload.isFavorite);
-          if (shouldFavorite) {
-            const { error } = await supabase
-              .from('user_favorites')
-              .upsert({ user_id: user.id, song_id: op.songId });
-            success = !error;
-          } else {
-            const { error } = await supabase
-              .from('user_favorites')
-              .delete()
-              .eq('user_id', user.id)
-              .eq('song_id', op.songId);
-            success = !error;
+          const favRes = await syncFavoriteToCloud(op.songId, shouldFavorite, user);
+          success = favRes.synced || !isValidUUID(op.songId);
+          break;
+        }
+
+        case 'PERMANENT_DELETE': {
+          const storagePaths = Array.isArray(op.payload.storagePaths)
+            ? (op.payload.storagePaths as string[])
+            : [];
+          const bucketId = String(op.payload.bucketId || STORAGE_BUCKET);
+
+          let allClean = true;
+          if (isValidUUID(op.songId)) {
+            const { data: rpcRes, error: rpcErr } = await supabase.rpc('permanently_delete_song', {
+              p_song_id: op.songId,
+            });
+            if (rpcErr) {
+              await supabase.from('user_favorites').delete().eq('song_id', op.songId);
+              await supabase.from('song_files').delete().eq('song_id', op.songId);
+              await supabase.from('songs').delete().eq('id', op.songId);
+            } else if (rpcRes?.success === false) {
+              // Blocked by an active program — drop stale pending purge cleanly
+              allClean = true;
+            }
           }
+
+          if (storagePaths.length > 0) {
+            const { error: rmErr } = await supabase.storage.from(bucketId).remove(storagePaths);
+            if (rmErr) {
+              allClean = false;
+            }
+          }
+          success = allClean;
           break;
         }
 
@@ -249,11 +277,12 @@ export async function performIncrementalSync(user: UserProfile): Promise<number>
   }
 
   // Fetch user favorites to restore account favorites on new device
-  const { data: userFavRows } = await supabase
+  const { data: userFavRows, error: favError } = await supabase
     .from('user_favorites')
     .select('song_id')
     .eq('user_id', user.id);
 
+  const favFetchSucceeded = !favError && Array.isArray(userFavRows);
   const favoriteSongIds = new Set((userFavRows || []).map((r) => r.song_id));
 
   let changesApplied = 0;
@@ -270,7 +299,11 @@ export async function performIncrementalSync(user: UserProfile): Promise<number>
     const files = cs.song_files as { storage_path: string; bucket_id: string }[] | undefined;
     const primaryFile = Array.isArray(files) && files.length > 0 ? files[0] : null;
 
-    const isFav = favoriteSongIds.has(cs.id) || Boolean(cs.is_favorite);
+    const isFav = favFetchSucceeded
+      ? favoriteSongIds.has(cs.id)
+      : localSong
+        ? Boolean(localSong.isFavorite)
+        : false;
 
     if (localSong) {
       // Conflict Resolution:
@@ -330,6 +363,32 @@ export async function performIncrementalSync(user: UserProfile): Promise<number>
 
       await db.songs.put(newSong);
       changesApplied++;
+    }
+    if (isFav) {
+      await db.favorites.put({ id: cs.id, songId: cs.id, createdAt: cs.created_at });
+    } else {
+      await db.favorites.delete(cs.id);
+    }
+  }
+
+  // Reconcile per-user favorites across existing local songs (since favorites don't bump songs.updated_at)
+  if (favFetchSucceeded) {
+    const pendingFavOps = await db.pendingOperations.filter((op) => op.type === 'FAVORITE').toArray();
+    const pendingFavSongIds = new Set(pendingFavOps.map((op) => op.songId));
+    const allLocal = await db.songs.toArray();
+
+    for (const ls of allLocal) {
+      if (pendingFavSongIds.has(ls.id)) continue;
+      const shouldFav = favoriteSongIds.has(ls.id);
+      if (Boolean(ls.isFavorite) !== shouldFav) {
+        await db.songs.update(ls.id, { isFavorite: shouldFav });
+        if (shouldFav) {
+          await db.favorites.put({ id: ls.id, songId: ls.id, createdAt: ls.createdAt });
+        } else {
+          await db.favorites.delete(ls.id);
+        }
+        changesApplied++;
+      }
     }
   }
 
@@ -418,7 +477,7 @@ export async function downloadTrack(
   onProgress?: (percent: number) => void
 ): Promise<{ success: boolean; error?: string }> {
   if (!isSupabaseConfigured()) {
-    return { success: false, error: 'Supabase is not configured.' };
+    return { success: false, error: 'Cloud sync is currently unavailable.' };
   }
 
   try {

@@ -39,6 +39,7 @@ import {
   getDetailedStorageEstimate,
   requestPersistentStorage,
 } from '../services/db';
+import { checkSongDeletionSafety } from '../services/cloudLibrary';
 import {
   fetchPendingStudents,
   fetchActiveStudents,
@@ -55,8 +56,8 @@ export interface SettingsPageProps {
   deletedSongs: Song[];
   activityLogs: ActivityLogEntry[];
   onRestoreSong: (songId: string) => void;
-  onPermanentlyDeleteSong: (songId: string) => void;
-  onEmptyRecoveryBin: () => void;
+  onPermanentlyDeleteSong: (songId: string) => Promise<{ success: boolean; error?: string }> | void;
+  onEmptyRecoveryBin: () => Promise<void> | void;
   onRefreshUserData?: () => void;
   onOpenInstall?: () => void;
   isStandalone?: boolean;
@@ -88,6 +89,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onClearAllOfflineDownloads,
 }) => {
   const isTeacher = user?.role === 'TEACHER';
+  const isLibraryAdmin = user?.status === 'APPROVED';
 
   // Modals
   const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState(false);
@@ -96,6 +98,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isManageStorageModalOpen, setIsManageStorageModalOpen] = useState(false);
   const [songToPermanentlyDelete, setSongToPermanentlyDelete] = useState<Song | null>(null);
+  const [permanentDeleteCheck, setPermanentDeleteCheck] = useState<{
+    checking: boolean;
+    canDelete: boolean;
+    activePrograms: { id: string; title: string }[];
+    sharesStorageAsset: boolean;
+  } | null>(null);
+  const [isPurgingSong, setIsPurgingSong] = useState(false);
 
   // Storage & Sync Metrics (Requirement 3)
   const downloadedCount = songs.filter((s) => s.isLocalAvailable && !s.isDeleted).length;
@@ -178,9 +187,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     await loadStorageInfo();
     alert(
       granted
-        ? 'Persistent storage granted! Repertoire music in IndexedDB is protected against browser clearing.'
-        : 'Storage persistence status updated.'
+        ? 'Offline storage protection enabled! Your downloaded songs are protected against automatic clearing.'
+        : 'Storage protection status updated.'
     );
+  };
+
+  const handleOpenPermanentDeleteConfirm = async (song: Song) => {
+    setSongToPermanentlyDelete(song);
+    setPermanentDeleteCheck({
+      checking: true,
+      canDelete: true,
+      activePrograms: [],
+      sharesStorageAsset: false,
+    });
+    const safety = await checkSongDeletionSafety(song);
+    setPermanentDeleteCheck({
+      checking: false,
+      canDelete: safety.canDelete,
+      activePrograms: safety.activePrograms,
+      sharesStorageAsset: safety.sharesStorageAsset,
+    });
   };
 
   // Teacher approves student
@@ -379,24 +405,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       )}
 
-      {/* Android & PWA Setup */}
+      {/* Mobile App Setup */}
       <Card className="space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-charcoal">
             <Smartphone className="w-4 h-4 text-sage" />
-            <h4 className="text-sm font-semibold">Android &amp; PWA Setup</h4>
+            <h4 className="text-sm font-semibold">Mobile App Setup</h4>
           </div>
           {isStandalone ? (
             <Badge variant="sage" size="sm">Installed</Badge>
           ) : (
-            <Badge variant="neutral" size="sm">Browser Tab</Badge>
+            <Badge variant="neutral" size="sm">Web View</Badge>
           )}
         </div>
 
         <p className="text-xs text-charcoal-muted leading-relaxed">
           {isStandalone
-            ? 'Naatyavedam is running in standalone mode on your Android device with Web Share Target and native audio attachment sharing.'
-            : 'Install this application to your Android phone home screen for full-screen offline use and WhatsApp audio sharing.'}
+            ? 'Naatyavedam Library is installed on your phone for offline rehearsals and quick audio sharing.'
+            : 'Install this app on your phone home screen for full-screen offline use and easy WhatsApp audio sharing.'}
         </p>
 
         {isStandalone && (
@@ -407,7 +433,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <p className="text-[11px] text-charcoal-muted leading-relaxed">
               1. In WhatsApp, tap or long-press the audio file, then tap the <strong>three dots menu (⋮) &rarr; Share</strong> (do not use the Forward arrow).<br />
               2. Select <strong>Naatyavedam Library</strong> from Android&apos;s share list.<br />
-              3. <em>Note:</em> If your icon doesn&apos;t appear yet, uninstall the old app icon from your home screen and reinstall it from Chrome so Android updates the native audio intent filters.
+              3. <em>Note:</em> If the icon doesn&apos;t appear yet, remove the app icon from your home screen and install it again from Chrome.
             </p>
           </div>
         )}
@@ -449,7 +475,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
 
         <p className="text-xs text-charcoal-muted leading-relaxed">
-          Classical dance tracks are cached in your device&apos;s IndexedDB for uninterrupted rehearsals.
+          Music tracks are saved on your device so you can rehearse uninterrupted without internet.
         </p>
 
         {/* Live Storage Meter */}
@@ -627,15 +653,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       <div className="p-4 rounded-xl bg-canvas-subtle/70 border border-border/80 text-xs space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-charcoal-muted">Application</span>
-          <span className="font-semibold text-charcoal">Naatyavedam Library PWA</span>
+          <span className="font-semibold text-charcoal">Naatyavedam Library</span>
         </div>
         <div className="flex items-center justify-between">
-          <span className="text-charcoal-muted">Role Security</span>
-          <span className="font-semibold text-sage">Phase 4: Supabase Role-Based Auth</span>
+          <span className="text-charcoal-muted">School Access</span>
+          <span className="font-semibold text-sage">Verified Member Library</span>
         </div>
         <div className="flex items-center justify-between">
-          <span className="text-charcoal-muted">Offline Support</span>
-          <span className="font-semibold text-charcoal">Dexie IndexedDB + Service Worker</span>
+          <span className="text-charcoal-muted">Offline Playback</span>
+          <span className="font-semibold text-charcoal">Enabled for Rehearsals</span>
         </div>
       </div>
 
@@ -944,26 +970,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </Modal>
 
-      {/* Recovery Bin Modal (With Role-Based Deletion Permissions) */}
+      {/* Recovery Bin Modal (With Library Admin Restore & Permanent Delete) */}
       <Modal
         isOpen={isRecoveryModalOpen}
         onClose={() => setIsRecoveryModalOpen(false)}
-        title="Shared Recovery Bin (Trash)"
-        description="Deleted dance songs remain here so no school repertoire is accidentally lost."
+        title="Shared Recovery Bin"
+        description="Deleted songs stay here so nothing is accidentally lost."
       >
         <div className="space-y-3 py-1">
           {/* Role Permission Notice */}
           <div className="p-2.5 rounded-xl bg-canvas-subtle border border-border text-[11px] text-charcoal-muted flex items-start gap-2">
             <ShieldCheck className="w-3.5 h-3.5 text-sage flex-shrink-0 mt-0.5" />
             <span>
-              {isTeacher
-                ? 'Teacher Controls: You can restore songs or permanently delete them from the library.'
-                : 'Student Permissions: You can restore deleted songs to the library. Only the dance teacher can permanently delete songs.'}
+              {isLibraryAdmin
+                ? 'Library Admin Access: You can restore deleted songs to the library or permanently delete them.'
+                : 'View deleted repertoire items awaiting recovery.'}
             </span>
           </div>
 
-          {/* Teacher Empty Bin Trigger */}
-          {isTeacher && deletedSongs.length > 0 && (
+          {/* Empty Bin Trigger (Teacher & Approved Students) */}
+          {isLibraryAdmin && deletedSongs.length > 0 && (
             <div className="flex justify-end">
               <Button
                 variant="danger"
@@ -996,32 +1022,36 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         <span>•</span>
                         <span>{song.deletedAt ? formatDate(song.deletedAt) : 'Recently'}</span>
                       </div>
-                      <span className="text-[11px] text-charcoal-muted block mt-0.5">
-                        Category: {song.category || 'Repertoire'}
-                      </span>
+                      {song.category && song.category !== 'General' && song.category !== 'Other' && (
+                        <span className="text-[11px] text-charcoal-muted block mt-0.5">
+                          Label: {song.category}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1.5 flex-shrink-0">
-                      <Button
-                        variant="sage-subtle"
-                        size="sm"
-                        onClick={() => onRestoreSong(song.id)}
-                        className="flex items-center gap-1 text-xs h-8 px-2.5 font-medium"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Restore</span>
-                      </Button>
+                      {isLibraryAdmin && (
+                        <Button
+                          variant="sage-subtle"
+                          size="sm"
+                          onClick={() => onRestoreSong(song.id)}
+                          className="flex items-center gap-1 text-xs h-8 px-2.5 font-medium"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Restore</span>
+                        </Button>
+                      )}
 
-                      {/* Permanent Delete is strictly available to Teachers only */}
-                      {isTeacher && (
+                      {isLibraryAdmin && (
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => setSongToPermanentlyDelete(song)}
-                          className="text-xs h-8 px-2 text-red-600 hover:text-red-700 hover:bg-red-50 border-red-200"
-                          title="Permanently Purge Song (Teacher Only)"
+                          onClick={() => handleOpenPermanentDeleteConfirm(song)}
+                          className="text-xs h-8 px-2.5 text-red-600 hover:text-red-700 hover:bg-red-50 border-red-200 flex items-center gap-1"
+                          title="Permanently Delete Song"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
+                          <span className="hidden xs:inline">Delete</span>
                         </Button>
                       )}
                     </div>
@@ -1033,18 +1063,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </Modal>
 
-      {/* Empty Recovery Bin Confirmation Modal (Teacher Only) */}
+      {/* Empty Recovery Bin Confirmation Modal */}
       <Modal
         isOpen={isEmptyBinConfirmOpen}
         onClose={() => setIsEmptyBinConfirmOpen(false)}
         title="Empty Recovery Bin?"
-        description="Permanent deletion from device storage."
+        description="Permanent deletion cannot be undone."
       >
         <div className="space-y-3 py-1">
           <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
             <span>
-              This will permanently delete all <strong className="font-bold">{deletedSongs.length} songs</strong> in the recovery bin. Their audio blobs will be permanently wiped from IndexedDB. This action cannot be undone.
+              This will permanently delete all <strong className="font-bold">{deletedSongs.length} songs</strong> in the recovery bin from both your device and the shared cloud library. Any audio still used by active dance programs will be protected. This action cannot be undone.
             </span>
           </div>
 
@@ -1055,8 +1085,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <Button
               variant="danger"
               size="sm"
-              onClick={() => {
-                onEmptyRecoveryBin();
+              onClick={async () => {
+                await onEmptyRecoveryBin();
                 setIsEmptyBinConfirmOpen(false);
               }}
             >
@@ -1112,35 +1142,59 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </Modal>
 
-      {/* Explicit Permanent Deletion Confirmation Modal with Documented Retention Policy (Requirement 2) */}
+      {/* Explicit Permanent Deletion Confirmation Modal with Reference Protection */}
       <Modal
         isOpen={Boolean(songToPermanentlyDelete)}
-        onClose={() => setSongToPermanentlyDelete(null)}
-        title="Permanently Purge Song?"
-        description="Irrevocable deletion from device storage and cloud database."
+        onClose={() => {
+          if (!isPurgingSong) {
+            setSongToPermanentlyDelete(null);
+            setPermanentDeleteCheck(null);
+          }
+        }}
+        title="Permanently Delete Song?"
+        description="This action cannot be undone."
       >
         <div className="space-y-4 py-1">
           <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
             <div className="font-bold flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 text-red-600 flex-shrink-0" />
-              <span>Target: &ldquo;{songToPermanentlyDelete?.title}&rdquo;</span>
+              <span>&ldquo;{songToPermanentlyDelete?.title}&rdquo;</span>
             </div>
             <p className="text-[11px] text-red-700 leading-relaxed">
-              This will permanently destroy the audio file binary and metadata record from Supabase cloud servers and all offline IndexedDB caches.
+              This will permanently remove the song, its details, and its saved audio file from both the cloud library and your device. This action cannot be undone.
             </p>
           </div>
+
+          {permanentDeleteCheck?.checking && (
+            <div className="p-3 rounded-xl bg-canvas-subtle border border-border text-xs text-charcoal-muted flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-sage" />
+              <span>Checking program references before deletion...</span>
+            </div>
+          )}
+
+          {permanentDeleteCheck && !permanentDeleteCheck.checking && !permanentDeleteCheck.canDelete && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+              <strong className="block font-semibold">Protected by Active Dance Program</strong>
+              <p className="text-[11px] leading-relaxed">
+                This audio file is still used in: <strong>{permanentDeleteCheck.activePrograms.map((p) => p.title).join(', ')}</strong>. Remove it from those programs first to prevent broken sequences.
+              </p>
+            </div>
+          )}
+
+          {permanentDeleteCheck && !permanentDeleteCheck.checking && permanentDeleteCheck.sharesStorageAsset && permanentDeleteCheck.canDelete && (
+            <div className="p-3 rounded-xl bg-sage-light/50 border border-sage/30 text-[11px] text-charcoal-muted leading-relaxed">
+              <strong className="text-charcoal font-semibold">Shared Audio Protection:</strong> The underlying audio file is still referenced by another entry and will remain safely intact.
+            </div>
+          )}
 
           {/* Documented Retention Policy */}
           <div className="p-3 rounded-xl bg-canvas-subtle border border-border text-xs text-charcoal space-y-1.5">
             <div className="font-bold flex items-center gap-1 text-charcoal">
               <ShieldCheck className="w-3.5 h-3.5 text-sage" />
-              <span>Documented Retention Policy</span>
+              <span>Recovery Policy</span>
             </div>
             <p className="text-[11px] text-charcoal-muted leading-relaxed">
-              Deleted repertoire tracks are safely retained in the shared Recovery Bin for <strong>30 days</strong> so rehearsals and classical dance productions are never disrupted by accidental deletes. Any approved student or teacher may restore them at any time.
-            </p>
-            <p className="text-[11px] text-charcoal-muted leading-relaxed">
-              Proceeding now bypasses the 30-day retention buffer and permanently wipes the recording.
+              Deleted songs stay in the Recovery Bin for <strong>30 days</strong> so rehearsals are protected against accidental deletes. Confirming now removes this song immediately and permanently.
             </p>
           </div>
 
@@ -1148,21 +1202,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setSongToPermanentlyDelete(null)}
+              disabled={isPurgingSong}
+              onClick={() => {
+                setSongToPermanentlyDelete(null);
+                setPermanentDeleteCheck(null);
+              }}
             >
               Cancel (Keep in Bin)
             </Button>
             <Button
               variant="danger"
               size="sm"
-              onClick={() => {
+              disabled={isPurgingSong || Boolean(permanentDeleteCheck && !permanentDeleteCheck.canDelete) || Boolean(permanentDeleteCheck?.checking)}
+              onClick={async () => {
                 if (songToPermanentlyDelete) {
-                  onPermanentlyDeleteSong(songToPermanentlyDelete.id);
-                  setSongToPermanentlyDelete(null);
+                  setIsPurgingSong(true);
+                  try {
+                    await onPermanentlyDeleteSong(songToPermanentlyDelete.id);
+                    setSongToPermanentlyDelete(null);
+                    setPermanentDeleteCheck(null);
+                  } finally {
+                    setIsPurgingSong(false);
+                  }
                 }
               }}
             >
-              Confirm Permanent Deletion
+              {isPurgingSong ? 'Deleting...' : 'Delete Permanently'}
             </Button>
           </div>
         </div>
@@ -1185,7 +1250,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </span>
             </div>
             <div className="flex justify-between text-xs">
-              <span className="text-charcoal-muted">Available Phone Quota:</span>
+              <span className="text-charcoal-muted">Available Device Space:</span>
               <span className="font-semibold text-charcoal">
                 {storageInfo && storageInfo.quotaBytes > 0 ? (storageInfo.quotaBytes / 1024 / 1024 / 1024).toFixed(1) : '0.0'} GB
               </span>
@@ -1197,7 +1262,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
 
           <div className="p-2.5 rounded-xl bg-sage-light/40 border border-sage/30 text-[11px] text-charcoal-muted leading-relaxed">
-            <strong className="text-charcoal font-semibold">Safe Deletion:</strong> Removing a song from offline storage only deletes the local audio file from this device. The song title, choreography notes, dance categories, and cloud backup remain 100% safe. You can stream or re-download it anytime.
+            <strong className="text-charcoal font-semibold">Safe Deletion:</strong> Removing a song from offline storage only deletes the local audio file from this device. The song title, notes, and cloud backup remain 100% safe. You can stream or re-download it anytime.
           </div>
 
           {/* Clear All Downloads Action */}

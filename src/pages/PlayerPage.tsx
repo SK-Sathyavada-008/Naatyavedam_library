@@ -176,7 +176,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
           >
             <div className="w-4 h-4 rounded-full bg-charcoal mb-1" />
             <span className="text-[9px] font-bold text-sage uppercase tracking-wider truncate max-w-[80px]">
-              {song.category || 'Natyam'}
+              {song.category && song.category !== 'General' ? song.category : 'Kuchipudi'}
             </span>
           </div>
         </div>
@@ -235,7 +235,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
                 <button
                   onClick={() => onDownloadSong(song)}
                   className="flex items-center gap-1 text-[11px] text-sage hover:text-sage-hover bg-sage-light/60 hover:bg-sage-light border border-sage-border px-2 py-0.5 rounded-full transition-colors font-semibold"
-                  title="Download to IndexedDB for offline rehearsals"
+                  title="Download to device for offline rehearsals"
                 >
                   <Download className="w-3 h-3" />
                   <span>Download Track</span>
@@ -337,7 +337,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
             <span>{playbackRate}x Tempo</span>
           </button>
 
-          {/* Loop Mode for Jatiswaram practice */}
+          {/* Loop Mode for rehearsal practice */}
           <button
             onClick={onToggleLoop}
             className={cn(

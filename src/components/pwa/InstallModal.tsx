@@ -36,7 +36,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
             న
           </div>
           <div>
-            <h4 className="text-sm font-bold text-charcoal">Naatyavedam Library PWA</h4>
+            <h4 className="text-sm font-bold text-charcoal">Naatyavedam Library</h4>
             <p className="text-xs text-charcoal-muted leading-tight mt-0.5">
               Works offline without browser URL bars or tabs.
             </p>

@@ -19,13 +19,14 @@ import {
   Volume2,
   Check,
 } from 'lucide-react';
-import { Program, ProgramItem, Song, UserProfile } from '../types';
+import { Program, ProgramItem, ProgramAudio, Song, UserProfile } from '../types';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Modal } from '../components/ui/Modal';
-import { formatDate, formatDuration, cn } from '../utils';
+import { formatDate, formatDuration, cn, generateUUID } from '../utils';
+import { extractAudioDuration } from '../services/audioImporter';
 import {
   getLocalPrograms,
   saveLocalProgram,
@@ -35,7 +36,9 @@ import {
   saveLocalProgramItem,
   deleteLocalProgramItem,
   reorderLocalProgramItems,
-  saveSongWithBlob,
+  saveProgramAudioBlob,
+  getAllLocalProgramAudio,
+  deleteProgramAudioIfUnreferenced,
 } from '../services/db';
 
 export interface ProgramsPageProps {
@@ -63,6 +66,7 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
   const [selectedProgram, setSelectedProgram] = useState<Program | null>(null);
   const [programs, setPrograms] = useState<Program[]>([]);
   const [programItems, setProgramItems] = useState<ProgramItem[]>([]);
+  const [programAudioMap, setProgramAudioMap] = useState<Map<string, ProgramAudio>>(new Map());
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(true);
 
@@ -99,10 +103,14 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
     }
   }, []);
 
-  // Load items for the selected program
+  // Load items and program-specific audio cuts for the selected program
   const refreshProgramItems = useCallback(async (progId: string) => {
     try {
-      const items = await getLocalProgramItems(progId);
+      const [items, allProgramAudio] = await Promise.all([
+        getLocalProgramItems(progId),
+        getAllLocalProgramAudio(),
+      ]);
+      setProgramAudioMap(new Map(allProgramAudio.map((pa) => [pa.id, pa])));
       setProgramItems(items);
     } catch (err) {
       console.error('Failed to load program items:', err);
@@ -119,19 +127,48 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
     }
   }, [selectedProgram, refreshProgramItems]);
 
-  // Resolve Song metadata for each program item
+  // Resolve Song or Program-Specific Audio metadata for each program item
   const resolvedProgramSongs: { item: ProgramItem; song: Song }[] = programItems
     .map((item) => {
-      const matched = librarySongs.find((s) => s.id === item.songId);
-      if (matched) {
-        return {
-          item,
-          song: {
-            ...matched,
-            title: item.displayTitleOverride || matched.title,
-          },
-        };
+      if (item.sourceType === 'program_audio' && item.programAudioId) {
+        const pa = programAudioMap.get(item.programAudioId);
+        if (pa) {
+          const playableCut: Song = {
+            id: pa.id,
+            title: item.displayTitleOverride || pa.displayTitle,
+            originalFilename: pa.originalFilename,
+            fileType: pa.fileFormat,
+            fileSize: pa.fileSize,
+            duration: pa.duration,
+            createdAt: pa.createdAt,
+            updatedAt: pa.createdAt,
+            isFavorite: false,
+            isLocalAvailable: Boolean(pa.isLocalAvailable ?? true),
+            syncStatus: 'local_only',
+            category: 'Program Cut',
+            isDeleted: false,
+            storagePath: pa.storagePath || undefined,
+            bucketId: 'program-audio',
+            uploadedBy: pa.uploadedBy,
+            uploadedByName: pa.uploadedByName,
+          };
+          return { item, song: playableCut };
+        }
       }
+
+      if (item.songId) {
+        const matched = librarySongs.find((s) => s.id === item.songId && !s.isDeleted);
+        if (matched) {
+          return {
+            item,
+            song: {
+              ...matched,
+              title: item.displayTitleOverride || matched.title,
+            },
+          };
+        }
+      }
+
       return null;
     })
     .filter((entry): entry is { item: ProgramItem; song: Song } => entry !== null);
@@ -250,44 +287,44 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
     await refreshProgramItems(selectedProgram.id);
   };
 
-  // Upload custom performance cut directly to program
+  // Upload custom performance cut directly to program (stored separately from main Music Library)
   const handleUploadPerformanceCut = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProgram || !uploadFile) return;
 
     const cutTitle = uploadTitle.trim() || uploadFile.name.replace(/\.[^/.]+$/, '');
-    const newSongId = `custom_cut_${Date.now()}`;
+    const cutId = generateUUID();
+    const now = new Date().toISOString();
+    const duration = await extractAudioDuration(uploadFile).catch(() => null);
 
-    // 1. Create a Song record for this edited audio
-    const newSong: Song = {
-      id: newSongId,
-      title: `${cutTitle} (${selectedProgram.title} Cut)`,
+    // 1. Save as separate ProgramAudio asset (never mixes into shared Music Library)
+    const programAudio: ProgramAudio = {
+      id: cutId,
+      programId: selectedProgram.id,
+      displayTitle: cutTitle,
       originalFilename: uploadFile.name,
-      fileType: uploadFile.type || 'audio/mpeg',
+      storagePath: '',
+      fileFormat: uploadFile.type || 'audio/mpeg',
       fileSize: uploadFile.size,
-      duration: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      isFavorite: false,
+      duration,
+      uploadedBy: user?.id || 'local',
+      uploadedByName: user?.fullName || 'Member',
+      createdAt: now,
       isLocalAvailable: true,
-      syncStatus: 'local_only',
-      category: 'Performance Cut',
-      isDeleted: false,
     };
 
-    // Save audio blob into IndexedDB
-    await saveSongWithBlob(newSong, uploadFile);
+    await saveProgramAudioBlob(programAudio, uploadFile);
 
-    // 2. Add as program item
+    // 2. Add as program_audio item referencing programAudioId
     const newItem: ProgramItem = {
-      id: `pitem-${Date.now()}`,
+      id: generateUUID(),
       programId: selectedProgram.id,
       sourceType: 'program_audio',
-      songId: newSongId,
+      programAudioId: cutId,
       position: programItems.length,
       displayTitleOverride: cutTitle,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
     };
 
     await saveLocalProgramItem(newItem);
@@ -298,12 +335,19 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
     setUploadFile(null);
   };
 
-  // Remove Song from Program
+  // Remove Song or Program Cut from Program
   const handleRemoveItem = async (itemId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!selectedProgram) return;
 
+    const targetItem = programItems.find((it) => it.id === itemId);
     await deleteLocalProgramItem(itemId, selectedProgram.id);
+
+    // Clean up program-specific audio cut ONLY if no other program item references it
+    if (targetItem?.sourceType === 'program_audio' && targetItem.programAudioId) {
+      await deleteProgramAudioIfUnreferenced(targetItem.programAudioId);
+    }
+
     await refreshProgramItems(selectedProgram.id);
   };
 
@@ -807,7 +851,7 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
                 <Input
                   label="Display Title"
                   type="text"
-                  placeholder="e.g. Jatiswaram (Cut at 2nd Jati for Recital)"
+                  placeholder="e.g. Opening Piece (Stage Cut)"
                   value={uploadTitle}
                   onChange={(e) => setUploadTitle(e.target.value)}
                   required

@@ -158,9 +158,9 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                 Creates a standard, structured <strong>.zip archive</strong> containing all your dance music recordings, original filenames, Raagam &amp; Taalam metadata, favorites, and performance sequences.
               </p>
               <ul className="text-[11px] text-charcoal-muted space-y-1 list-disc list-inside pt-1">
-                <li>Contains high-quality audio files and JSON metadata</li>
+                <li>Includes audio files, song names, favorites, and programs</li>
                 <li>Can be archived to Google Drive, USB drives, or computers</li>
-                <li>Fully independent of network connectivity</li>
+                <li>Works completely offline</li>
               </ul>
             </div>
 
@@ -233,7 +233,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                 </h4>
               </div>
               <p className="text-xs text-charcoal-muted leading-relaxed">
-                Select a previously exported <code>.zip</code> or <code>.json</code> backup. The system validates the archive manifest and safely restores your dance songs and performance programs without corrupting existing records.
+                Select a previously exported <code>.zip</code> or <code>.json</code> backup. The app verifies your backup file and safely restores your dance songs and performance programs without overwriting existing tracks.
               </p>
             </div>
 

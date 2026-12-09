@@ -29,8 +29,12 @@ function validatePassword(password) {
   return { isValid: true };
 }
 
-function canPermanentlyDeleteSong(role) {
-  return role === 'TEACHER';
+function canPermanentlyDeleteSong(role, status) {
+  return status === 'APPROVED' && (role === 'TEACHER' || role === 'STUDENT');
+}
+
+function canManageSchoolAccounts(role, status) {
+  return role === 'TEACHER' && status === 'APPROVED';
 }
 
 function canAccessLibrary(status) {
@@ -75,9 +79,15 @@ test('Auth: usernameToEmail - Maps cleanly to internal domain', () => {
   assert.equal(usernameToEmail('Ananya_Dance '), 'ananya_dance@naatyavedam.com');
 });
 
-test('Auth: Role Permissions - Permanent song deletion strictly teacher only', () => {
-  assert.equal(canPermanentlyDeleteSong('TEACHER'), true);
-  assert.equal(canPermanentlyDeleteSong('STUDENT'), false);
+test('Auth: Role Permissions - All approved members have library admin delete; account admin stays strictly teacher only', () => {
+  assert.equal(canPermanentlyDeleteSong('TEACHER', 'APPROVED'), true);
+  assert.equal(canPermanentlyDeleteSong('STUDENT', 'APPROVED'), true);
+  assert.equal(canPermanentlyDeleteSong('STUDENT', 'PENDING'), false);
+  assert.equal(canPermanentlyDeleteSong('STUDENT', 'REMOVED'), false);
+
+  // Account management (approve/remove students, password resets) strictly Teacher only
+  assert.equal(canManageSchoolAccounts('TEACHER', 'APPROVED'), true);
+  assert.equal(canManageSchoolAccounts('STUDENT', 'APPROVED'), false);
 });
 
 test('Auth: Status Access - Only approved members get library access', () => {
