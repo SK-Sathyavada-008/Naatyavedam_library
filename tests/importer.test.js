@@ -35,15 +35,13 @@ test('Audio Importer - derives clean display title from filename', () => {
   assert.equal(deriveDisplayTitle('Sami_Ninne_Kori_Varnam.wav'), 'Sami Ninne Kori Varnam');
 });
 
-test('Audio Importer - guesses Kuchipudi dance categories', () => {
-  assert.equal(guessDanceCategory('Kalyani Jatiswaram'), 'Jatiswaram');
-  assert.equal(guessDanceCategory('Manduka Shabdam'), 'Shabdam');
-  assert.equal(guessDanceCategory('Sami Ninne Kori Varnam'), 'Varnam');
-  assert.equal(guessDanceCategory('Marakatha Mani Maya Tarangam'), 'Tarangam');
-  assert.equal(guessDanceCategory('Dhanashree Thillana'), 'Thillana');
-  assert.equal(guessDanceCategory('Gambhira Nattai Pushpanjali'), 'Pushpanjali');
-  assert.equal(guessDanceCategory('Angikam Bhuvanam Slokam'), 'Slokam');
-  assert.equal(guessDanceCategory('Adi Talam Korvai 1'), 'Practice / Talam');
+test('Audio Importer - assigns flexible default label without rigid Bharatanatyam presets', () => {
+  assert.equal(guessDanceCategory('Aalokaye Sri Baala Krishnam'), 'General');
+  assert.equal(guessDanceCategory('Manduka Shabdam'), 'General');
+  assert.equal(guessDanceCategory('Kalyani Jatiswaram'), 'General');
+  assert.equal(guessDanceCategory('Dhanashree Thillana'), 'General');
+  assert.equal(guessDanceCategory('Sami Ninne Kori Varnam'), 'General');
+  assert.equal(guessDanceCategory('Pushpanjali'), 'General');
 });
 
 test('Audio Generator - creates valid playable WAV Blob with RIFF header', async () => {

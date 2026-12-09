@@ -25,17 +25,7 @@ export interface PasswordResetRequest {
   reviewedAt?: string;
 }
 
-export type DanceCategory =
-  | 'Pushpanjali'
-  | 'Jatiswaram'
-  | 'Shabdam'
-  | 'Varnam'
-  | 'Keerthanam'
-  | 'Tarangam'
-  | 'Thillana'
-  | 'Slokam'
-  | 'Practice / Talam'
-  | 'Other';
+export type DanceCategory = string;
 
 export type SyncStatus =
   | 'local_only'
@@ -151,7 +141,7 @@ export interface DownloadInfoRecord {
 
 export interface PendingOperation {
   id: string;
-  type: 'UPLOAD' | 'RENAME' | 'DELETE' | 'RESTORE' | 'FAVORITE';
+  type: 'UPLOAD' | 'RENAME' | 'DELETE' | 'RESTORE' | 'FAVORITE' | 'PERMANENT_DELETE';
   songId: string;
   payload: Record<string, unknown>;
   createdAt: string;
@@ -215,7 +205,7 @@ export type SortOption = 'title-asc' | 'title-desc' | 'recent' | 'duration-desc'
 
 export interface ActivityLogEntry {
   id: string;
-  action: 'UPLOAD' | 'RENAME' | 'DELETE' | 'RESTORE';
+  action: 'UPLOAD' | 'RENAME' | 'DELETE' | 'RESTORE' | 'PERMANENT_DELETE';
   songId: string;
   songTitle: string;
   performedBy: string;

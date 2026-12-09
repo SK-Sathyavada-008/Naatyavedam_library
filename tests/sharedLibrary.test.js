@@ -193,9 +193,9 @@ class SimulatedCloudBackend {
     return song;
   }
 
-  // Permanent delete (Teacher Only)
+  // Permanent delete (Approved Library Admin: Teacher or Approved Student)
   permanentDelete(caller, songId) {
-    this.assertTeacher(caller);
+    this.assertApproved(caller);
     const song = this.songs.get(songId);
     if (song?.storagePath) {
       this.storage.delete(song.storagePath);
@@ -424,27 +424,40 @@ test('Shared Library: Unauthorized or Pending accounts are strictly denied acces
   assert.throws(() => backend.getSharedLibrary(unauthenticated), /RLS Violation/);
 });
 
-test('Shared Library: Only Teacher (Guru Veda) can permanently delete files from database/storage', () => {
+test('Shared Library: Both Approved Students and Teacher can permanently delete songs; pending/removed users denied', () => {
   const backend = new SimulatedCloudBackend();
   const teacher = { id: 't1', username: 'veda', fullName: 'Guru Veda', role: 'TEACHER', status: 'APPROVED' };
   const student = { id: 's1', username: 'sk', fullName: 'SK', role: 'STUDENT', status: 'APPROVED' };
+  const pending = { id: 'p1', username: 'pending_user', fullName: 'Pending', role: 'STUDENT', status: 'PENDING' };
 
   backend.addProfile(teacher);
   backend.addProfile(student);
+  backend.addProfile(pending);
 
-  const songId = generateUUID();
-  const song = backend.uploadSong(
-    student,
-    { id: songId, title: 'Slokam', originalFilename: 'slokam.mp3', fileType: 'audio/mpeg' },
-    Buffer.from('mp3')
+  const songId1 = generateUUID();
+  const song1 = backend.uploadSong(
+    teacher,
+    { id: songId1, title: 'Aalokaye Tarangam', originalFilename: 'aalokaye.aac', fileType: 'audio/aac' },
+    Buffer.from('aac')
   );
 
-  // Student attempts permanent hard-delete -> REJECTED
-  assert.throws(() => backend.permanentDelete(student, songId), /Operation requires TEACHER role/);
+  // Pending student cannot permanently delete -> REJECTED
+  assert.throws(() => backend.permanentDelete(pending, songId1), /RLS Violation/);
 
-  // Teacher performs permanent hard-delete -> SUCCESS
-  backend.permanentDelete(teacher, songId);
-  assert.equal(backend.songs.has(songId), false);
-  assert.equal(backend.storage.has(song.storagePath), false);
+  // Approved student performs permanent hard-delete -> SUCCESS
+  backend.permanentDelete(student, songId1);
+  assert.equal(backend.songs.has(songId1), false);
+  assert.equal(backend.storage.has(song1.storagePath), false);
+
+  // Teacher can also permanently delete -> SUCCESS
+  const songId2 = generateUUID();
+  const song2 = backend.uploadSong(
+    student,
+    { id: songId2, title: 'Ganapathi Taalam', originalFilename: 'ganapathi.m4a', fileType: 'audio/mp4' },
+    Buffer.from('m4a')
+  );
+  backend.permanentDelete(teacher, songId2);
+  assert.equal(backend.songs.has(songId2), false);
+  assert.equal(backend.storage.has(song2.storagePath), false);
 });
 

@@ -17,6 +17,8 @@ export interface UseAudioPlayerReturn extends PlayerState {
   nextSong: () => void;
   prevSong: () => void;
   clearError: () => void;
+  updateCurrentSongMetadata: (songId: string, patch: Partial<Song>) => void;
+  stopIfCurrentSong: (songId: string) => void;
 }
 
 export function useAudioPlayer(
@@ -175,7 +177,7 @@ export function useAudioPlayer(
           activeObjectUrlRef.current = audioSrc;
         } else if (song.storagePath) {
           // 2. Fallback to Supabase Storage signed URL
-          audioSrc = await getSignedAudioPlaybackUrl(song.storagePath);
+          audioSrc = await getSignedAudioPlaybackUrl(song.storagePath, song.bucketId);
         }
 
         if (!audioSrc) {
@@ -280,6 +282,27 @@ export function useAudioPlayer(
     setAudioError(null);
   }, []);
 
+  const updateCurrentSongMetadata = useCallback((songId: string, patch: Partial<Song>) => {
+    setCurrentSong((prev) => (prev && prev.id === songId ? { ...prev, ...patch } : prev));
+  }, []);
+
+  const stopIfCurrentSong = useCallback(
+    (songId: string) => {
+      if (currentSong?.id === songId) {
+        const audio = audioRef.current;
+        if (audio) {
+          audio.pause();
+          audio.src = '';
+        }
+        revokeActiveUrl();
+        setIsPlaying(false);
+        setCurrentTime(0);
+        setCurrentSong(null);
+      }
+    },
+    [currentSong, revokeActiveUrl]
+  );
+
   return {
     currentSong,
     isPlaying,
@@ -303,6 +326,8 @@ export function useAudioPlayer(
     nextSong,
     prevSong,
     clearError,
+    updateCurrentSongMetadata,
+    stopIfCurrentSong,
   };
 }
 

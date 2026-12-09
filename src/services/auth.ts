@@ -194,7 +194,7 @@ export async function signIn(
       if (authError.message.includes('Email not confirmed')) {
         return {
           success: false,
-          error: 'Your account is pending database email confirmation. Please run the setup SQL.',
+          error: 'Your account is not yet activated. Please contact your dance teacher.',
         };
       }
       return { success: false, error: authError.message };

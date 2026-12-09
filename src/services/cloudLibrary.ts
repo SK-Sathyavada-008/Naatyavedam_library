@@ -6,6 +6,8 @@ import {
   getSongAudioBlob,
   saveSongWithBlob,
   getLocalSongs,
+  deleteLocalSong,
+  checkLocalSongDeletionReferences,
 } from './db';
 
 const STORAGE_BUCKET = 'music-library';
@@ -102,7 +104,7 @@ export async function uploadSongToCloud(
 
   // Validate configuration & user status
   if (!isSupabaseConfigured()) {
-    const msg = 'Supabase credentials are not configured.';
+    const msg = 'Cloud sync is currently unavailable.';
     await db.pendingOperations.update(pendingOpId, { status: 'failed' });
     return { success: false, error: msg };
   }
@@ -285,10 +287,11 @@ export async function retryPendingUpload(
 }
 
 /**
- * Fetch all active songs from Supabase shared library, merging with local offline availability.
+ * Fetch all active songs from Supabase shared library, merging with local offline availability
+ * and per-user favorites synchronization (preventing overwrites from stale song rows).
  */
 export async function fetchSharedCloudLibrary(
-  _currentUser: UserProfile | null
+  currentUser: UserProfile | null
 ): Promise<Song[]> {
   if (!isSupabaseConfigured()) {
     return await getLocalSongs('recent');
@@ -308,15 +311,67 @@ export async function fetchSharedCloudLibrary(
 
     if (!cloudSongs) return await getLocalSongs('recent');
 
+    // Fetch per-user favorites from cloud when available
+    let cloudFavSet: Set<string> | null = null;
+    if (currentUser && isValidUUID(currentUser.id)) {
+      const { data: favRows, error: favError } = await supabase
+        .from('user_favorites')
+        .select('song_id')
+        .eq('user_id', currentUser.id);
+      if (!favError && Array.isArray(favRows)) {
+        cloudFavSet = new Set(favRows.map((r) => r.song_id));
+      }
+    }
+
+    // Preserve any pending offline FAVORITE toggles until drained
+    const pendingOps = await db.pendingOperations.toArray();
+    const pendingFavMap = new Map<string, boolean>();
+    const pendingDeleteSet = new Set<string>();
+    const pendingPermDeleteSet = new Set<string>();
+    for (const op of pendingOps.sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      if (op.type === 'FAVORITE') {
+        pendingFavMap.set(op.songId, Boolean(op.payload.isFavorite));
+      } else if (op.type === 'DELETE') {
+        pendingDeleteSet.add(op.songId);
+      } else if (op.type === 'RESTORE') {
+        pendingDeleteSet.delete(op.songId);
+      } else if (op.type === 'PERMANENT_DELETE') {
+        pendingPermDeleteSet.add(op.songId);
+      }
+    }
+
+    const localFavs = await db.favorites.toArray();
+    const localFavSet = new Set(localFavs.map((f) => f.songId));
+    const localAll = await db.songs.toArray();
+    const localSongMap = new Map(localAll.map((s) => [s.id, s]));
+
     // Merge each cloud song with local IndexedDB state
     const mergedSongs: Song[] = [];
+    const cloudSongIds = new Set<string>();
 
     for (const cs of cloudSongs) {
+      if (pendingPermDeleteSet.has(cs.id)) {
+        continue;
+      }
+
+      cloudSongIds.add(cs.id);
       const localBlob = await getSongAudioBlob(cs.id);
       const isLocalAvailable = Boolean(localBlob);
+      const existingLocal = localSongMap.get(cs.id);
 
       const files = cs.song_files as { storage_path: string; bucket_id: string }[] | undefined;
       const primaryFile = Array.isArray(files) && files.length > 0 ? files[0] : null;
+
+      let resolvedFavorite: boolean;
+      if (pendingFavMap.has(cs.id)) {
+        resolvedFavorite = pendingFavMap.get(cs.id)!;
+      } else if (cloudFavSet !== null) {
+        resolvedFavorite = cloudFavSet.has(cs.id);
+      } else {
+        resolvedFavorite = existingLocal ? Boolean(existingLocal.isFavorite) : localFavSet.has(cs.id);
+      }
+
+      const isLocallyDeleted = pendingDeleteSet.has(cs.id);
 
       const song: Song = {
         id: cs.id,
@@ -327,14 +382,14 @@ export async function fetchSharedCloudLibrary(
         duration: cs.duration !== null ? Number(cs.duration) : null,
         createdAt: cs.created_at,
         updatedAt: cs.updated_at,
-        isFavorite: Boolean(cs.is_favorite),
+        isFavorite: resolvedFavorite,
         isLocalAvailable,
         syncStatus: 'synced',
         ragam: cs.ragam || undefined,
         talam: cs.talam || undefined,
         composer: cs.composer || undefined,
-        category: cs.category || 'Other',
-        isDeleted: false,
+        category: cs.category || 'General',
+        isDeleted: isLocallyDeleted,
         storagePath: primaryFile?.storage_path,
         bucketId: primaryFile?.bucket_id || STORAGE_BUCKET,
         uploadedBy: cs.uploaded_by,
@@ -343,7 +398,27 @@ export async function fetchSharedCloudLibrary(
 
       // Upsert into local IndexedDB for instant offline search & fast cache
       await db.songs.put(song);
-      mergedSongs.push(song);
+      if (resolvedFavorite) {
+        await db.favorites.put({ id: cs.id, songId: cs.id, createdAt: cs.created_at });
+      } else {
+        await db.favorites.delete(cs.id);
+      }
+
+      if (!isLocallyDeleted) {
+        mergedSongs.push(song);
+      }
+    }
+
+    // Preserve local-only / pending upload tracks not yet in cloud
+    for (const localSong of localAll) {
+      if (
+        !localSong.isDeleted &&
+        !cloudSongIds.has(localSong.id) &&
+        !pendingPermDeleteSet.has(localSong.id) &&
+        (localSong.syncStatus === 'local_only' || localSong.syncStatus === 'pending_upload')
+      ) {
+        mergedSongs.unshift(localSong);
+      }
     }
 
     return mergedSongs;
@@ -351,6 +426,291 @@ export async function fetchSharedCloudLibrary(
     console.error('[CloudLibrary] Error in fetchSharedCloudLibrary:', err);
     return await getLocalSongs('recent');
   }
+}
+
+/**
+ * Persist a single favorite toggle to cloud (user_favorites), deduplicating any pending toggles.
+ * Returns false if offline or cloud sync failed so caller can queue/retry cleanly.
+ */
+export async function syncFavoriteToCloud(
+  songId: string,
+  isFavorite: boolean,
+  user: UserProfile | null
+): Promise<{ synced: boolean; error?: string }> {
+  if (!isSupabaseConfigured() || !navigator.onLine || !user || user.status !== 'APPROVED') {
+    return { synced: false };
+  }
+
+  if (!isValidUUID(user.id) || !isValidUUID(songId)) {
+    return { synced: false };
+  }
+
+  try {
+    if (isFavorite) {
+      const { error } = await supabase
+        .from('user_favorites')
+        .upsert({ user_id: user.id, song_id: songId }, { onConflict: 'user_id,song_id' });
+      if (error) {
+        console.warn('[Favorites] Cloud upsert failed:', error.message);
+        return { synced: false, error: error.message };
+      }
+    } else {
+      const { error } = await supabase
+        .from('user_favorites')
+        .delete()
+        .eq('user_id', user.id)
+        .eq('song_id', songId);
+      if (error) {
+        console.warn('[Favorites] Cloud delete failed:', error.message);
+        return { synced: false, error: error.message };
+      }
+    }
+
+    // Clear any stale pending FAVORITE ops for this song
+    await db.pendingOperations
+      .where('songId')
+      .equals(songId)
+      .filter((op) => op.type === 'FAVORITE')
+      .delete();
+
+    return { synced: true };
+  } catch (err: unknown) {
+    return {
+      synced: false,
+      error: err instanceof Error ? err.message : 'Favorite sync error',
+    };
+  }
+}
+
+/**
+ * Check whether permanently deleting a song is blocked by active dance programs
+ * or shares a cloud storage asset with another song/program-audio entry.
+ */
+export async function checkSongDeletionSafety(
+  song: Song
+): Promise<{
+  canDelete: boolean;
+  activePrograms: { id: string; title: string }[];
+  sharesStorageAsset: boolean;
+  storagePaths: string[];
+}> {
+  const localRefs = await checkLocalSongDeletionReferences(song.id, song.storagePath);
+  const activeProgMap = new Map<string, { id: string; title: string }>();
+  for (const p of localRefs.activePrograms) {
+    activeProgMap.set(p.id, { id: p.id, title: p.title });
+  }
+
+  let sharesStorageAsset = localRefs.sharesLocalStoragePath;
+  const pathSet = new Set<string>();
+  if (song.storagePath) pathSet.add(song.storagePath);
+
+  if (isSupabaseConfigured() && navigator.onLine && isValidUUID(song.id)) {
+    try {
+      // Check cloud program references
+      const { data: cloudItems } = await supabase
+        .from('program_items')
+        .select('program_id, programs(id, title, is_deleted)')
+        .eq('song_id', song.id);
+
+      if (Array.isArray(cloudItems)) {
+        for (const row of cloudItems) {
+          const rawProg = (row as unknown as {
+            programs?:
+              | { id: string; title: string; is_deleted: boolean }
+              | { id: string; title: string; is_deleted: boolean }[]
+              | null;
+          }).programs;
+          const prog = Array.isArray(rawProg) ? rawProg[0] : rawProg;
+          if (prog && !prog.is_deleted) {
+            activeProgMap.set(prog.id, { id: prog.id, title: prog.title });
+          }
+        }
+      }
+
+      // Check cloud song_files paths for this song
+      const { data: songFileRows } = await supabase
+        .from('song_files')
+        .select('storage_path')
+        .eq('song_id', song.id);
+
+      if (Array.isArray(songFileRows)) {
+        for (const sf of songFileRows) {
+          if (sf.storage_path) pathSet.add(sf.storage_path);
+        }
+      }
+
+      // Verify none of those storage paths are used by other songs or program audio
+      for (const path of pathSet) {
+        const { count: otherSongRefs } = await supabase
+          .from('song_files')
+          .select('id', { count: 'exact', head: true })
+          .eq('storage_path', path)
+          .neq('song_id', song.id);
+
+        const { count: progAudioRefs } = await supabase
+          .from('program_audio')
+          .select('id', { count: 'exact', head: true })
+          .eq('storage_path', path)
+          .eq('is_deleted', false);
+
+        if ((otherSongRefs || 0) > 0 || (progAudioRefs || 0) > 0) {
+          sharesStorageAsset = true;
+        }
+      }
+    } catch (err) {
+      console.warn('[CloudLibrary] Reference safety check warning:', err);
+    }
+  }
+
+  const activePrograms = Array.from(activeProgMap.values());
+  return {
+    canDelete: activePrograms.length === 0,
+    activePrograms,
+    sharesStorageAsset,
+    storagePaths: Array.from(pathSet),
+  };
+}
+
+/**
+ * Permanently delete a song from Recovery Bin (both Teacher and Approved Students).
+ * - Blocks deletion if an active program still uses the song.
+ * - Preserves shared storage objects if another song or program audio references them.
+ * - Removes cloud storage object + database metadata + local cache atomically and queues retries on transient failures.
+ */
+export async function cloudPermanentlyDeleteSong(
+  song: Song,
+  user: UserProfile
+): Promise<{
+  success: boolean;
+  blockedByPrograms?: { id: string; title: string }[];
+  storageDeleted?: boolean;
+  storagePreservedShared?: boolean;
+  error?: string;
+}> {
+  if (!user || user.status !== 'APPROVED') {
+    return {
+      success: false,
+      error: 'Only approved school members can permanently delete songs.',
+    };
+  }
+
+  const safety = await checkSongDeletionSafety(song);
+  if (!safety.canDelete) {
+    const names = safety.activePrograms.map((p) => p.title).join(', ');
+    return {
+      success: false,
+      blockedByPrograms: safety.activePrograms,
+      error: `Cannot permanently delete "${song.title}" because it is currently used in: ${names}. Remove it from those program(s) first.`,
+    };
+  }
+
+  const bucketId = song.bucketId || STORAGE_BUCKET;
+  let storageDeleted = false;
+  let storageDeleteFailed = false;
+  let storagePathsToRemove = safety.sharesStorageAsset ? [] : safety.storagePaths;
+
+  if (isSupabaseConfigured() && navigator.onLine && isValidUUID(song.id)) {
+    try {
+      // 1. Try atomic server-side RPC first (cleans obsolete program_items, favorites, song_files, songs & logs)
+      const { data: rpcData, error: rpcError } = await supabase.rpc('permanently_delete_song', {
+        p_song_id: song.id,
+      });
+
+      if (!rpcError && rpcData) {
+        if (rpcData.success === false) {
+          const blocked = Array.isArray(rpcData.blocked_by_programs)
+            ? rpcData.blocked_by_programs.map((t: string, idx: number) => ({
+                id: `prog-${idx}`,
+                title: t,
+              }))
+            : [];
+          return {
+            success: false,
+            blockedByPrograms: blocked,
+            error: rpcData.error || 'Cannot permanently delete: active program references remain.',
+          };
+        }
+
+        if (Array.isArray(rpcData.safe_storage_paths)) {
+          storagePathsToRemove = rpcData.safe_storage_paths as string[];
+        }
+      } else {
+        // Fallback: Direct RLS-protected deletion when RPC is not yet installed
+        // Clean obsolete program_items (from deleted programs), favorites, song_files, and song
+        await supabase.from('user_favorites').delete().eq('song_id', song.id);
+        await supabase.from('song_files').delete().eq('song_id', song.id);
+        const { error: deleteErr } = await supabase.from('songs').delete().eq('id', song.id);
+        if (deleteErr) {
+          throw new Error(deleteErr.message);
+        }
+
+        if (isValidUUID(user.id)) {
+          await supabase.from('activity_logs').insert({
+            account_id: user.id,
+            username: user.username,
+            action_type: 'PERMANENT_DELETE',
+            song_id: null,
+            song_title: song.title,
+            previous_value: 'recovery_bin',
+            new_value: 'permanently_deleted',
+            details: {
+              performed_by_name: user.fullName,
+              deleted_song_id: song.id,
+            },
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+
+      // 2. Remove unshared audio objects from Supabase Storage
+      if (!safety.sharesStorageAsset && storagePathsToRemove.length > 0) {
+        const { error: storageError } = await supabase.storage
+          .from(bucketId)
+          .remove(storagePathsToRemove);
+
+        if (storageError) {
+          console.warn('[CloudLibrary] Storage object removal failed, queueing retry:', storageError.message);
+          storageDeleteFailed = true;
+        } else {
+          storageDeleted = true;
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Cloud permanent deletion failed';
+      return { success: false, error: msg };
+    }
+  } else if (isSupabaseConfigured() && isValidUUID(song.id)) {
+    // Offline: mark for retry once online
+    storageDeleteFailed = true;
+  }
+
+  // Queue storage/cloud purge retry if offline or storage removal failed transiently
+  if (storageDeleteFailed) {
+    await db.pendingOperations.put({
+      id: `op_perm_delete_${song.id}`,
+      type: 'PERMANENT_DELETE',
+      songId: song.id,
+      payload: {
+        songTitle: song.title,
+        storagePaths: storagePathsToRemove,
+        bucketId,
+      },
+      createdAt: new Date().toISOString(),
+      status: 'pending',
+      retryCount: 0,
+    });
+  } else {
+    await db.pendingOperations.where('songId').equals(song.id).delete();
+  }
+
+  // Always remove local IndexedDB song & blob safely (except leave audioBlob if another local copy existed)
+  await deleteLocalSong(song.id, false);
+
+  return {
+    success: true,
+    storageDeleted,
+    storagePreservedShared: safety.sharesStorageAsset,
+  };
 }
 
 /**
@@ -592,12 +952,15 @@ export async function cloudRestoreSong(
 /**
  * Generate a short-lived signed URL for secure playback without making bucket public.
  */
-export async function getSignedAudioPlaybackUrl(storagePath: string): Promise<string | null> {
+export async function getSignedAudioPlaybackUrl(
+  storagePath: string,
+  bucketId: string = STORAGE_BUCKET
+): Promise<string | null> {
   if (!isSupabaseConfigured() || !storagePath) return null;
 
   try {
     const { data, error } = await supabase.storage
-      .from(STORAGE_BUCKET)
+      .from(bucketId || STORAGE_BUCKET)
       .createSignedUrl(storagePath, 3600); // 1-hour signed URL
 
     if (error || !data) {
@@ -620,7 +983,7 @@ export async function downloadSongForOffline(
   user: UserProfile | null
 ): Promise<{ success: boolean; error?: string }> {
   if (!isSupabaseConfigured()) {
-    return { success: false, error: 'Supabase is not configured.' };
+    return { success: false, error: 'Cloud sync is currently unavailable.' };
   }
 
   try {
@@ -716,11 +1079,13 @@ export async function fetchSharedActivityLogs(): Promise<ActivityLogEntry[]> {
             ? `Uploaded ${row.details?.category || 'repertoire'} audio`
             : row.action_type === 'DELETE'
               ? 'Moved track to Recovery Bin'
-              : row.action_type === 'RESTORE'
-                ? 'Restored track from Recovery Bin'
-                : row.action_type === 'DOWNLOAD'
-                  ? 'Downloaded for offline practice'
-                  : `Action: ${row.action_type}`,
+              : row.action_type === 'PERMANENT_DELETE'
+                ? 'Permanently deleted track'
+                : row.action_type === 'RESTORE'
+                  ? 'Restored track from Recovery Bin'
+                  : row.action_type === 'DOWNLOAD'
+                    ? 'Downloaded for offline practice'
+                    : `Action: ${row.action_type}`,
     }));
   } catch (err) {
     console.error('[CloudLibrary] Error in fetchSharedActivityLogs:', err);

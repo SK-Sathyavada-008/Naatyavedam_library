@@ -126,17 +126,16 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   // Hidden file input ref
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const categories = [
-    'All',
-    'Pushpanjali',
-    'Jatiswaram',
-    'Shabdam',
-    'Varnam',
-    'Keerthanam',
-    'Tarangam',
-    'Thillana',
-    'Slokam',
-  ];
+  // Dynamically derive custom folder/label filters solely from existing songs (no rigid presets)
+  const categories = useMemo(() => {
+    const customTags = new Set<string>();
+    for (const s of songs) {
+      if (!s.isDeleted && s.category && s.category !== 'General' && s.category !== 'Other') {
+        customTags.add(s.category);
+      }
+    }
+    return ['All', ...Array.from(customTags).sort((a, b) => a.localeCompare(b))];
+  }, [songs]);
 
   // Handle phone / browser file picker selection
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -495,9 +494,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                 <span>Favorites</span>
               </button>
 
-              <div className="w-[1px] h-4 bg-border mx-1 flex-shrink-0" />
+              {categories.length > 1 && <div className="w-[1px] h-4 bg-border mx-1 flex-shrink-0" />}
 
-              {/* Dance Categories */}
+              {/* Custom Song Labels (only shown if songs have tags) */}
               {categories.slice(1).map((cat) => (
                 <button
                   key={cat}
@@ -571,11 +570,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           <div className="flex items-center gap-2">
             <WifiOff className="w-4 h-4 text-amber-700 flex-shrink-0" />
             <span>
-              <strong>Offline Mode:</strong> Repertoire stored locally in IndexedDB.
+              <strong>Offline Mode:</strong> Playing from your saved library.
               {(syncState?.pendingCount || 0) > 0 && ` (${syncState?.pendingCount} changes waiting to sync)`}
             </span>
           </div>
-          <Badge variant="neutral" size="sm">Local DB</Badge>
+          <Badge variant="neutral" size="sm">Offline</Badge>
         </div>
       ) : syncState?.isSyncing ? (
         <div className="mb-3 px-3.5 py-2 rounded-xl bg-sage-light/60 border border-sage/30 text-xs text-sage-hover flex items-center justify-between gap-2 shadow-subtle">
@@ -641,7 +640,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
         <span className="text-[11px] text-sage font-medium bg-sage-light/70 px-2 py-0.5 rounded-md flex items-center gap-1">
           <CheckCircle className="w-3 h-3" />
-          <span>Offline Fuzzy Search</span>
+          <span>Ready Offline</span>
         </span>
       </div>
 
@@ -657,7 +656,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   No songs matching &ldquo;{searchQuery}&rdquo;
                 </h3>
                 <p className="text-xs text-charcoal-muted mt-1 leading-relaxed">
-                  Try checking for typos or searching by dance category (e.g. <em>Jatiswaram</em> or <em>Shabdam</em>).
+                  Try checking for typos, fewer letters, or searching by the original file name.
                 </p>
                 <Button
                   variant="secondary"
@@ -819,7 +818,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       )}
 
                       {song.isLocalAvailable && song.syncStatus !== 'local_only' && !isThisPlaying && (
-                        <span title="Stored locally in IndexedDB (Offline ready)">
+                        <span title="Saved on device for offline practice">
                           <CheckCircle className="w-3.5 h-3.5 text-sage flex-shrink-0" />
                         </span>
                       )}
@@ -832,7 +831,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5 text-xs text-charcoal-muted mt-0.5 truncate">
-                      {song.category && (
+                      {song.category && song.category !== 'General' && song.category !== 'Other' && (
                         <Badge variant="sage" size="sm">
                           {song.category}
                         </Badge>
@@ -862,7 +861,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
                   {/* Favorite Toggle */}
                   <button
-                    onClick={() => onToggleFavorite(song.id)}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleFavorite(song.id);
+                    }}
                     aria-label={song.isFavorite ? 'Remove from favorites' : 'Add to favorites'}
                     className={cn(
                       'w-9 h-9 rounded-lg flex items-center justify-center transition-colors',
@@ -909,7 +912,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
               </p>
             </div>
             <p className="text-xs text-charcoal-subtle">
-              Copying audio into your device's IndexedDB. Original phone files remain untouched.
+              Saving audio into your library. Original phone files remain untouched.
             </p>
           </div>
         </Modal>
@@ -1053,7 +1056,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             label="Display Title"
             value={renameTitleInput}
             onChange={(e) => setRenameTitleInput(e.target.value)}
-            placeholder="e.g. Kalyani Jatiswaram - Rehearsal 1"
+            placeholder="e.g. Aalokaye Sri Baala Krishnam"
             autoFocus
           />
           {songToRename && (
@@ -1081,7 +1084,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       >
         <div className="space-y-3 py-1">
           <p className="text-xs text-charcoal leading-relaxed">
-            This will download <strong>{undownloadedSongs.length} song{undownloadedSongs.length === 1 ? '' : 's'}</strong> (~{(totalUndownloadedBytes / 1024 / 1024).toFixed(1)} MB) into your browser's IndexedDB storage.
+            This will download <strong>{undownloadedSongs.length} song{undownloadedSongs.length === 1 ? '' : 's'}</strong> (~{(totalUndownloadedBytes / 1024 / 1024).toFixed(1)} MB) to your device for offline practice.
           </p>
           <div className="p-3 rounded-xl bg-sage-light/50 border border-sage/30 text-xs text-charcoal space-y-1">
             <div className="font-semibold text-sage-hover">Offline Practice Guarantee</div>

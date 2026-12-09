@@ -48,6 +48,9 @@ export const ActivityPage: React.FC<ActivityPageProps> = ({
   // Filter logs
   const filteredLogs = activityLogs.filter((log) => {
     if (filterAction === 'ALL') return true;
+    if (filterAction === 'DELETE') {
+      return log.action === 'DELETE' || log.action === 'PERMANENT_DELETE';
+    }
     return log.action === filterAction;
   });
 
@@ -73,6 +76,13 @@ export const ActivityPage: React.FC<ActivityPageProps> = ({
           color: 'warning' as const,
           icon: <Trash2 className="w-3.5 h-3.5" />,
           bgColor: 'bg-amber-50 text-amber-700',
+        };
+      case 'PERMANENT_DELETE':
+        return {
+          label: 'Deleted Permanently',
+          color: 'warning' as const,
+          icon: <Trash2 className="w-3.5 h-3.5" />,
+          bgColor: 'bg-red-50 text-red-700',
         };
       case 'RESTORE':
         return {
