@@ -54,7 +54,7 @@ BEGIN
         'ACCOUNT_APPROVED',
         'ACCOUNT_REJECTED'
       )
-    );
+    ) NOT VALID;
 EXCEPTION WHEN undefined_table THEN
   NULL;
 END $$;
@@ -145,8 +145,16 @@ CREATE POLICY "program_audio_delete_policy" ON public.program_audio
   USING (public.is_approved());
 
 -- 4.5 Storage Objects: Allow all approved members to manage objects in music-library & program-audio buckets
+DROP POLICY IF EXISTS "music_storage_select_policy" ON storage.objects;
+DROP POLICY IF EXISTS "music_storage_insert_policy" ON storage.objects;
+DROP POLICY IF EXISTS "music_storage_update_policy" ON storage.objects;
 DROP POLICY IF EXISTS "music_storage_delete_policy" ON storage.objects;
+DROP POLICY IF EXISTS "music_storage_select" ON storage.objects;
+DROP POLICY IF EXISTS "music_storage_insert" ON storage.objects;
+DROP POLICY IF EXISTS "music_storage_update" ON storage.objects;
 DROP POLICY IF EXISTS "music_storage_delete" ON storage.objects;
+DROP POLICY IF EXISTS "program_audio_storage_select" ON storage.objects;
+DROP POLICY IF EXISTS "program_audio_storage_insert" ON storage.objects;
 DROP POLICY IF EXISTS "program_audio_storage_delete" ON storage.objects;
 DROP POLICY IF EXISTS "music_storage_all" ON storage.objects;
 
