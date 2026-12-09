@@ -283,9 +283,23 @@ export async function revalidateSession(): Promise<SessionRevalidationResult> {
   }
 
   try {
-    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    let { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+
+    // Attempt a silent token refresh if session is missing or near expiry
     if (sessionError || !sessionData?.session?.user) {
-      return { profile: null, isRevoked: false };
+      const { data: refreshedData } = await supabase.auth.refreshSession();
+      if (refreshedData?.session?.user) {
+        sessionData = refreshedData;
+        sessionError = null;
+      }
+    }
+
+    if (sessionError || !sessionData?.session?.user) {
+      return {
+        profile: null,
+        isRevoked: true,
+        reason: 'Your session expired. Please sign in again to sync your library.',
+      };
     }
 
     const userId = sessionData.session.user.id;

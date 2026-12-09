@@ -549,3 +549,27 @@ describe('Bugfix Verification - Clean UI Copy & Zero Bharatanatyam Presets', () 
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 6. POST-LOGIN IMMEDIATE LIBRARY SYNC & EXPIRED SESSION PROTECTION
+// ---------------------------------------------------------------------------
+describe('Bugfix Verification - Post-Login Sync & Expired Session Guard', () => {
+  it('verifies handleLoginSuccess immediately triggers cloud refresh and sync without requiring page reload', () => {
+    const appSource = readProjectFile('src/App.tsx');
+    assert.match(
+      appSource,
+      /handleLoginSuccess[\s\S]*?refreshLibraryFromDB\(profile\)[\s\S]*?syncAll\(profile\)/
+    );
+  });
+
+  it('verifies init validates/refreshes session before calling refreshLibraryFromDB and fetchSharedCloudLibrary checks session', () => {
+    const appSource = readProjectFile('src/App.tsx');
+    const cloudSource = readProjectFile('src/services/cloudLibrary.ts');
+    const authSource = readProjectFile('src/services/auth.ts');
+
+    assert.match(appSource, /const isSessionValid = await checkLiveSession\(savedUser\)/);
+    assert.match(cloudSource, /const \{ data: sessionData \} = await supabase\.auth\.getSession\(\)/);
+    assert.match(authSource, /supabase\.auth\.refreshSession\(\)/);
+  });
+});
+

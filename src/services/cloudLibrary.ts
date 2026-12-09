@@ -298,6 +298,13 @@ export async function fetchSharedCloudLibrary(
   }
 
   try {
+    // Ensure a valid auth session exists before querying RLS-protected tables;
+    // otherwise RLS returns [] and would overwrite offline local songs.
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return await getLocalSongs('recent');
+    }
+
     const { data: cloudSongs, error } = await supabase
       .from('songs')
       .select('*, song_files(storage_path, bucket_id)')

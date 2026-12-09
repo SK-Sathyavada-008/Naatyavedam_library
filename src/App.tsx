@@ -210,18 +210,19 @@ export const App: React.FC = () => {
   });
 
   // Revalidate live session with backend safely without false logouts
-  const checkLiveSession = useCallback(async (localUser: UserProfile | null) => {
-    if (!navigator.onLine || !localUser) return;
+  const checkLiveSession = useCallback(async (localUser: UserProfile | null): Promise<boolean> => {
+    if (!navigator.onLine || !localUser) return true;
 
     try {
       const { profile: backendProfile, isRevoked, reason } = await revalidateSession();
 
       if (isRevoked) {
-        console.warn('[Auth] Session revoked by teacher. Logging out.');
+        console.warn('[Auth] Session revoked or expired. Prompting re-login.');
         setUser(null);
         await setAppSetting('currentUser', null);
         setRevocationMessage(reason || 'Your account access has been revoked or your session has expired.');
         navigateTo('login');
+        return false;
       } else if (backendProfile) {
         setUser((prev) => {
           if (!prev) return backendProfile;
@@ -237,10 +238,12 @@ export const App: React.FC = () => {
           return prev;
         });
       }
+      return true;
     } catch (err) {
       console.error('[Auth] Error revalidating session:', err);
+      return true;
     }
-  }, []);
+  }, [navigateTo]);
 
   // Initial load from IndexedDB and persistent user session (RUNS STRICTLY ONCE ON MOUNT)
   useEffect(() => {
@@ -312,12 +315,12 @@ export const App: React.FC = () => {
         }
       }
 
-      // 4. Load songs from Dexie / Supabase
-      await refreshLibraryFromDB(savedUser);
-      setIsDbInitialized(true);
+      // 4. Verify/refresh session BEFORE cloud fetch so expired tokens do not return empty RLS lists
+      const isSessionValid = await checkLiveSession(savedUser);
 
-      // 5. Verify session status with Supabase backend
-      await checkLiveSession(savedUser);
+      // 5. Load songs from local storage & cloud
+      await refreshLibraryFromDB(isSessionValid ? savedUser : null);
+      setIsDbInitialized(true);
     }
     init();
   }, []); // Run strictly once on mount!
@@ -368,6 +371,10 @@ export const App: React.FC = () => {
 
     if (profile.status === 'APPROVED') {
       navigateTo('library');
+      await refreshLibraryFromDB(profile);
+      syncAll(profile)
+        .then(() => refreshLibraryFromDB(profile))
+        .catch((err) => console.warn('[Sync] Post-login background sync warning:', err));
     }
   };
 
