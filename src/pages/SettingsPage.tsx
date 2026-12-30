@@ -63,6 +63,7 @@ export interface SettingsPageProps {
   isStandalone?: boolean;
   songs?: Song[];
   syncState?: SyncState;
+  isOnline?: boolean;
   onManualSync?: () => Promise<void>;
   onNavigate?: (view: AppView) => void;
   onLibraryRestored?: () => void;
@@ -82,6 +83,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   isStandalone = false,
   songs = [],
   syncState,
+  isOnline,
   onManualSync,
   onNavigate,
   onLibraryRestored,
@@ -109,13 +111,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   // Storage & Sync Metrics (Requirement 3)
   const downloadedCount = songs.filter((s) => s.isLocalAvailable && !s.isDeleted).length;
   const awaitingDownloadCount = songs.filter((s) => !s.isLocalAvailable && !s.isDeleted).length;
-  const awaitingUploadCount = syncState?.pendingCount ?? 0;
+  const unsyncedLocalSongsCount = songs.filter(
+    (s) =>
+      !s.isDeleted &&
+      s.isLocalAvailable &&
+      (s.syncStatus === 'local_only' || s.syncStatus === 'pending_upload')
+  ).length;
+  const awaitingUploadCount = Math.max(syncState?.pendingCount ?? 0, unsyncedLocalSongsCount);
+  const online = isOnline ?? navigator.onLine;
   const syncStatus = syncState?.isSyncing
     ? 'Syncing with cloud...'
-    : !navigator.onLine
+    : !online
     ? 'Offline'
     : syncState?.error
     ? 'Sync Error'
+    : awaitingUploadCount > 0
+    ? 'Pending Upload'
     : 'Fully Synchronized';
 
   // Offline Storage Info
@@ -464,7 +475,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             variant={
               syncStatus === 'Syncing with cloud...'
                 ? 'sage'
-                : syncStatus === 'Offline'
+                : syncStatus === 'Offline' || syncStatus === 'Pending Upload'
                 ? 'warning'
                 : 'neutral'
             }

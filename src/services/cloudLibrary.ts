@@ -1,6 +1,6 @@
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import type { Song, UserProfile, ActivityLogEntry, PendingOperation } from '../types';
-import { isValidUUID, generateUUID } from '../utils';
+import { isValidUUID, generateUUID, getUploadPendingOpId } from '../utils';
 import {
   db,
   getSongAudioBlob,
@@ -10,8 +10,25 @@ import {
   checkLocalSongDeletionReferences,
 } from './db';
 
+import {
+  createInFlightUploadTracker,
+  isValidStoragePathForSong,
+  runUploadPipeline,
+} from './uploadHelpers';
+
 const STORAGE_BUCKET = 'music-library';
 const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB
+
+type UploadSongResult = {
+  success: boolean;
+  songId?: string;
+  storagePath?: string;
+  error?: string;
+};
+
+const runInFlightUpload = createInFlightUploadTracker<UploadSongResult>();
+
+export { isValidStoragePathForSong };
 
 /**
  * Sanitize filename for secure storage paths.
@@ -83,176 +100,333 @@ export async function uploadSongToCloud(
   song: Song,
   audioBlob: Blob,
   user: UserProfile
-): Promise<{ success: boolean; storagePath?: string; error?: string }> {
-  const pendingOpId = `upload_${song.id}`;
+): Promise<UploadSongResult> {
+  return runInFlightUpload(song.id, () => performUploadSongToCloud(song, audioBlob, user));
+}
 
-  // 1 & 2. Create pending upload record in IndexedDB
+async function performUploadSongToCloud(
+  song: Song,
+  audioBlob: Blob,
+  user: UserProfile
+): Promise<UploadSongResult> {
+  let validSongId = song.id;
+  let pendingOpId = getUploadPendingOpId(validSongId);
+  const existingOp = await db.pendingOperations.get(pendingOpId);
+  const previousRetryCount = existingOp?.retryCount ?? 0;
+  let effectiveRetryCount = previousRetryCount;
+  const nowIso = new Date().toISOString();
+  let createdAt = existingOp?.createdAt || nowIso;
+  let currentPayload: Record<string, unknown> = {
+    ...(existingOp?.payload || {}),
+    songId: validSongId,
+    title: song.title,
+    filename: song.originalFilename,
+  };
+
+  // 1 & 2. Create/update pending upload record in IndexedDB while preserving retryCount
   const pendingOp: PendingOperation = {
     id: pendingOpId,
     type: 'UPLOAD',
-    songId: song.id,
-    payload: {
-      songId: song.id,
-      title: song.title,
-      filename: song.originalFilename,
-    },
-    createdAt: new Date().toISOString(),
+    songId: validSongId,
+    payload: currentPayload,
+    createdAt,
+    lastAttempt: nowIso,
     status: 'processing',
-    retryCount: 0,
+    retryCount: effectiveRetryCount,
   };
   await db.pendingOperations.put(pendingOp);
 
-  // Validate configuration & user status
+  // Validate configuration, user approval, and size BEFORE any migration or network calls
   if (!isSupabaseConfigured()) {
     const msg = 'Cloud sync is currently unavailable.';
-    await db.pendingOperations.update(pendingOpId, { status: 'failed' });
-    return { success: false, error: msg };
+    await db.pendingOperations.put({
+      ...pendingOp,
+      status: 'failed',
+      lastAttempt: new Date().toISOString(),
+      error: msg,
+      payload: { ...currentPayload, error: msg },
+    });
+    await db.songs.update(validSongId, { syncStatus: 'pending_upload' });
+    return { success: false, songId: validSongId, error: msg };
   }
 
   if (user.status !== 'APPROVED') {
     const msg = 'User account is not approved to upload songs.';
-    await db.pendingOperations.update(pendingOpId, { status: 'failed' });
-    return { success: false, error: msg };
+    await db.pendingOperations.put({
+      ...pendingOp,
+      status: 'failed',
+      lastAttempt: new Date().toISOString(),
+      error: msg,
+      payload: { ...currentPayload, error: msg },
+    });
+    await db.songs.update(validSongId, { syncStatus: 'pending_upload' });
+    return { success: false, songId: validSongId, error: msg };
   }
 
   if (audioBlob.size > MAX_FILE_SIZE) {
     const msg = `Audio file exceeds maximum size of 100MB (${(audioBlob.size / 1024 / 1024).toFixed(1)}MB).`;
-    await db.pendingOperations.update(pendingOpId, { status: 'failed' });
-    return { success: false, error: msg };
+    await db.pendingOperations.put({
+      ...pendingOp,
+      status: 'failed',
+      lastAttempt: new Date().toISOString(),
+      error: msg,
+      payload: { ...currentPayload, error: msg },
+    });
+    await db.songs.update(validSongId, { syncStatus: 'pending_upload' });
+    return { success: false, songId: validSongId, error: msg };
   }
 
-  // Ensure song.id is a valid UUID for PostgreSQL
-  let validSongId = song.id;
+  // Ensure song ID is a valid UUID for PostgreSQL via a single atomic transaction
+  // without mutating the caller's `song` object.
+  let migratedFromId: string | null = null;
   if (!isValidUUID(validSongId)) {
-    validSongId = generateUUID();
-    const oldId = song.id;
-    song.id = validSongId;
-    // Migrate local db record
+    const oldId = validSongId;
+    const oldPendingOpId = pendingOpId;
+    const newId = generateUUID();
+    const newPendingOpId = getUploadPendingOpId(newId);
+    const nextPayload: Record<string, unknown> = {
+      ...currentPayload,
+      songId: newId,
+      title: song.title,
+      filename: song.originalFilename,
+    };
+    let migratedCreatedAt = createdAt;
+    let migratedRetryCount = effectiveRetryCount;
+
     try {
-      await db.songs.delete(oldId);
-      await db.songs.put({ ...song, id: validSongId });
-      const b = await db.audioBlobs.get(oldId);
-      if (b) {
-        await db.audioBlobs.delete(oldId);
-        await db.audioBlobs.put({ ...b, id: validSongId, songId: validSongId });
-      }
-    } catch (migErr) {
-      console.warn('[CloudLibrary] Note: Local id migration warning:', migErr);
+      await db.transaction(
+        'rw',
+        [
+          db.songs,
+          db.audioBlobs,
+          db.downloadInfo,
+          db.favorites,
+          db.programItems,
+          db.pendingOperations,
+        ],
+        async () => {
+          const existingOldSong = await db.songs.get(oldId);
+          await db.songs.put({ ...(existingOldSong || song), id: newId });
+          await db.songs.delete(oldId);
+
+          const b = await db.audioBlobs.get(oldId);
+          if (b) {
+            await db.audioBlobs.put({ ...b, id: newId, songId: newId });
+            await db.audioBlobs.delete(oldId);
+          }
+
+          const dl = await db.downloadInfo.get(oldId);
+          if (dl) {
+            await db.downloadInfo.put({ ...dl, id: newId, songId: newId });
+            await db.downloadInfo.delete(oldId);
+          }
+
+          const fav = await db.favorites.get(oldId);
+          if (fav) {
+            await db.favorites.put({ ...fav, id: newId, songId: newId });
+            await db.favorites.delete(oldId);
+          }
+
+          const oldProgramItems = await db.programItems.where('songId').equals(oldId).toArray();
+          for (const item of oldProgramItems) {
+            await db.programItems.update(item.id, { songId: newId });
+          }
+
+          const oldPendingOps = await db.pendingOperations.where('songId').equals(oldId).toArray();
+          for (const op of oldPendingOps) {
+            if (op.type === 'UPLOAD') {
+              migratedRetryCount = Math.max(migratedRetryCount, op.retryCount || 0);
+              await db.pendingOperations.delete(op.id);
+            } else {
+              await db.pendingOperations.update(op.id, {
+                songId: newId,
+                payload: { ...op.payload, songId: newId },
+              });
+            }
+          }
+          await db.pendingOperations.delete(oldPendingOpId);
+
+          const migratedExistingOp = await db.pendingOperations.get(newPendingOpId);
+          migratedCreatedAt = migratedExistingOp?.createdAt || migratedCreatedAt;
+          migratedRetryCount = Math.max(migratedRetryCount, migratedExistingOp?.retryCount || 0);
+
+          await db.pendingOperations.put({
+            id: newPendingOpId,
+            type: 'UPLOAD',
+            songId: newId,
+            payload: nextPayload,
+            createdAt: migratedCreatedAt,
+            lastAttempt: new Date().toISOString(),
+            status: 'processing',
+            retryCount: migratedRetryCount,
+          });
+        }
+      );
+
+      migratedFromId = oldId;
+      validSongId = newId;
+      pendingOpId = newPendingOpId;
+      currentPayload = nextPayload;
+      createdAt = migratedCreatedAt;
+      effectiveRetryCount = migratedRetryCount;
+    } catch (migErr: unknown) {
+      const msg = `Local ID migration failed: ${migErr instanceof Error ? migErr.message : 'Unknown error'}`;
+      console.error('[CloudLibrary]', msg);
+      await db.pendingOperations.put({
+        ...pendingOp,
+        status: 'failed',
+        lastAttempt: new Date().toISOString(),
+        error: msg,
+        payload: { ...currentPayload, error: msg },
+      });
+      await db.songs.update(oldId, { syncStatus: 'pending_upload' });
+      return { success: false, songId: oldId, error: msg };
     }
   }
 
   const uploaderId = isValidUUID(user.id) ? user.id : null;
-  const storagePath = generateAudioStoragePath(validSongId, song.originalFilename);
+  const persistedSong = await db.songs.get(validSongId);
+  const candidateStoragePath = song.storagePath || persistedSong?.storagePath || null;
+  const candidateBucketId = song.bucketId || persistedSong?.bucketId || null;
 
   try {
-    // 3. Upload binary audio to Supabase Storage (private bucket, authenticated RLS)
-    const { error: storageError } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .upload(storagePath, audioBlob, {
-        contentType: song.fileType || 'audio/mpeg',
-        upsert: false, // Prevent accidental overwrite
-      });
-
-    if (storageError) {
-      throw new Error(`Storage upload failed: ${storageError.message}`);
-    }
-
-    // 4. Save song metadata in PostgreSQL `songs` table
-    const { error: songError } = await supabase.from('songs').upsert(
-      {
-        id: validSongId,
-        title: song.title,
-        original_filename: song.originalFilename,
-        file_type: song.fileType,
-        file_size: song.fileSize,
-        duration: song.duration,
-        ragam: song.ragam || null,
-        talam: song.talam || null,
-        composer: song.composer || null,
-        category: song.category || 'Other',
-        notes: null,
-        is_favorite: song.isFavorite || false,
-        is_deleted: false,
-        uploaded_by: uploaderId,
-        uploaded_by_name: user.fullName || user.username,
-        created_at: song.createdAt,
-        updated_at: new Date().toISOString(),
+    // 3 & 4. Upload binary (if needed), persist storagePath immediately, and upsert songs + song_files
+    const { storagePath, bucketId } = await runUploadPipeline({
+      songId: validSongId,
+      fileType: song.fileType,
+      existingStoragePath: candidateStoragePath,
+      existingBucketId: candidateBucketId,
+      defaultBucketId: STORAGE_BUCKET,
+      generatePath: () => generateAudioStoragePath(validSongId, song.originalFilename),
+      deps: {
+        uploadToStorage: (path, targetBucket) =>
+          supabase.storage.from(targetBucket).upload(path, audioBlob, {
+            contentType: song.fileType || 'audio/mpeg',
+            upsert: false, // Prevent accidental overwrite
+          }),
+        persistLocalStoragePath: async (path, targetBucket) => {
+          await db.songs.update(validSongId, {
+            storagePath: path,
+            bucketId: targetBucket,
+            syncStatus: 'pending_upload',
+          });
+        },
+        upsertSongRow: () =>
+          supabase.from('songs').upsert(
+            {
+              id: validSongId,
+              title: song.title,
+              original_filename: song.originalFilename,
+              file_type: song.fileType,
+              file_size: song.fileSize,
+              duration: song.duration,
+              ragam: song.ragam || null,
+              talam: song.talam || null,
+              composer: song.composer || null,
+              category: song.category || 'Other',
+              notes: null,
+              is_favorite: song.isFavorite || false,
+              is_deleted: false,
+              uploaded_by: uploaderId,
+              uploaded_by_name: user.fullName || user.username,
+              created_at: song.createdAt,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'id' }
+          ),
+        upsertSongFileRow: (path, targetBucket) =>
+          supabase.from('song_files').upsert(
+            {
+              song_id: validSongId,
+              bucket_id: targetBucket,
+              storage_path: path,
+              file_name: song.originalFilename,
+              mime_type: song.fileType,
+              size_bytes: song.fileSize,
+              duration_seconds: song.duration,
+              uploaded_by: uploaderId,
+              created_at: song.createdAt,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'storage_path' }
+          ),
       },
-      { onConflict: 'id' }
-    );
-
-    if (songError) {
-      throw new Error(`Song metadata save failed: ${songError.message}`);
-    }
-
-    // Save song file metadata in `song_files` table
-    const { error: fileError } = await supabase.from('song_files').upsert(
-      {
-        song_id: validSongId,
-        bucket_id: STORAGE_BUCKET,
-        storage_path: storagePath,
-        file_name: song.originalFilename,
-        mime_type: song.fileType,
-        size_bytes: song.fileSize,
-        duration_seconds: song.duration,
-        uploaded_by: uploaderId,
-        created_at: song.createdAt,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'storage_path' }
-    );
-
-    if (fileError) {
-      console.warn('[CloudLibrary] Note: song_files insert warning:', fileError.message);
-    }
+    });
 
     // 5. Mark local record as synchronized
     await db.songs.update(validSongId, {
       syncStatus: 'synced',
       isLocalAvailable: true,
       storagePath,
-      bucketId: STORAGE_BUCKET,
+      bucketId,
       uploadedBy: uploaderId || undefined,
       uploadedByName: user.fullName,
     });
 
-    // Remove pending operation on success
+    // Remove ALL UPLOAD pending operations for this song (including legacy op_upload_* entries)
     await db.pendingOperations.delete(pendingOpId);
-
-    // 6. Add activity log entry to Supabase
-    if (uploaderId) {
-      await supabase.from('activity_logs').insert({
-        account_id: uploaderId,
-        username: user.username,
-        action_type: 'UPLOAD',
-        song_id: validSongId,
-        song_title: song.title,
-        details: {
-          performed_by_name: user.fullName,
-          filename: song.originalFilename,
-          category: song.category,
-        },
-        timestamp: new Date().toISOString(),
-      });
+    await db.pendingOperations
+      .where('songId')
+      .equals(validSongId)
+      .filter((op) => op.type === 'UPLOAD')
+      .delete();
+    if (migratedFromId && migratedFromId !== validSongId) {
+      await db.pendingOperations.delete(getUploadPendingOpId(migratedFromId));
+      await db.pendingOperations
+        .where('songId')
+        .equals(migratedFromId)
+        .filter((op) => op.type === 'UPLOAD')
+        .delete();
     }
 
-    return { success: true, storagePath };
+    // 6. Add activity log entry to Supabase (non-blocking so logging failures never revert synced state)
+    if (uploaderId) {
+      try {
+        const { error: logError } = await supabase.from('activity_logs').insert({
+          account_id: uploaderId,
+          username: user.username,
+          action_type: 'UPLOAD',
+          song_id: validSongId,
+          song_title: song.title,
+          details: {
+            performed_by_name: user.fullName,
+            filename: song.originalFilename,
+            category: song.category,
+          },
+          timestamp: new Date().toISOString(),
+        });
+        if (logError) {
+          console.warn('[CloudLibrary] Non-blocking activity log warning:', logError.message);
+        }
+      } catch (logErr) {
+        console.warn('[CloudLibrary] Non-blocking activity log warning:', logErr);
+      }
+    }
+
+    return { success: true, songId: validSongId, storagePath };
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : 'Unknown upload error';
     console.error('[CloudLibrary] Upload error:', errorMsg);
 
-    // Keep local copy & update pending record with error for retry
-    await db.pendingOperations.update(pendingOpId, {
+    // Keep local copy & persist pending record with error for retry
+    const latestOp = await db.pendingOperations.get(pendingOpId);
+    await db.pendingOperations.put({
+      id: pendingOpId,
+      type: 'UPLOAD',
+      songId: validSongId,
+      payload: { ...(latestOp?.payload || currentPayload), error: errorMsg },
+      createdAt: latestOp?.createdAt || createdAt,
+      lastAttempt: new Date().toISOString(),
       status: 'failed',
-      retryCount: (pendingOp.retryCount || 0) + 1,
-      payload: { ...pendingOp.payload, error: errorMsg },
+      retryCount: effectiveRetryCount + 1,
+      error: errorMsg,
     });
 
-    await db.songs.update(song.id, {
+    await db.songs.update(validSongId, {
       syncStatus: 'pending_upload',
     });
 
-    return { success: false, error: errorMsg };
+    return { success: false, songId: validSongId, error: errorMsg };
   }
 }
 
@@ -276,9 +450,13 @@ export async function retryPendingUpload(
 
   const blob = await getSongAudioBlob(song.id);
   if (!blob) {
+    const errorMsg = 'Local audio file missing for retry.';
+    await db.songs.update(song.id, { isLocalAvailable: false });
     await db.pendingOperations.update(pendingOpId, {
       status: 'failed',
-      payload: { ...pendingOp.payload, error: 'Local audio file missing for retry.' },
+      lastAttempt: new Date().toISOString(),
+      error: errorMsg,
+      payload: { ...pendingOp.payload, error: errorMsg },
     });
     return { success: false, error: 'Local audio file is missing.' };
   }

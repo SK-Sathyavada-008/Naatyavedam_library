@@ -88,6 +88,26 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 );
 
 -- ==============================================================================
+-- 3.1 DEVICE RECORDS TABLE
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.device_records (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  device_name TEXT,
+  user_agent TEXT,
+  ip_address TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  last_active_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_user_device UNIQUE(user_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_records_user ON public.device_records(user_id);
+CREATE INDEX IF NOT EXISTS idx_device_records_device ON public.device_records(device_id);
+CREATE INDEX IF NOT EXISTS idx_device_records_last_active ON public.device_records(last_active_at DESC);
+
+-- ==============================================================================
 -- 4. SONGS TABLE (Shared Kuchipudi Music Repertoire)
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.songs (
@@ -232,13 +252,17 @@ VALUES (
     'audio/x-m4a',
     'audio/mp4',
     'audio/flac',
+    'audio/x-flac',
+    'audio/webm',
+    'application/ogg',
     'audio/amr',
     'audio/3gpp'
   ]
 )
 ON CONFLICT (id) DO UPDATE SET
   public = false,
-  file_size_limit = 104857600;
+  file_size_limit = 104857600,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
 
 -- 9.2 program-audio bucket for edited rehearsal clips
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
@@ -259,6 +283,7 @@ ON CONFLICT (id) DO UPDATE SET
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.password_reset_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.device_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.songs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.song_files ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
@@ -309,6 +334,29 @@ CREATE POLICY "activity_logs_select" ON public.activity_logs FOR SELECT TO authe
 DROP POLICY IF EXISTS "activity_logs_insert" ON public.activity_logs;
 CREATE POLICY "activity_logs_insert" ON public.activity_logs FOR INSERT TO authenticated WITH CHECK (public.is_approved());
 
+-- 10.4.1 Device Records policies
+DROP POLICY IF EXISTS "device_records_select_policy" ON public.device_records;
+DROP POLICY IF EXISTS "device_records_insert_policy" ON public.device_records;
+DROP POLICY IF EXISTS "device_records_update_policy" ON public.device_records;
+DROP POLICY IF EXISTS "device_records_delete_policy" ON public.device_records;
+
+CREATE POLICY "device_records_select_policy" ON public.device_records
+  FOR SELECT TO authenticated
+  USING (user_id = auth.uid() OR public.is_teacher());
+
+CREATE POLICY "device_records_insert_policy" ON public.device_records
+  FOR INSERT TO authenticated
+  WITH CHECK (user_id = auth.uid());
+
+CREATE POLICY "device_records_update_policy" ON public.device_records
+  FOR UPDATE TO authenticated
+  USING (user_id = auth.uid())
+  WITH CHECK (user_id = auth.uid());
+
+CREATE POLICY "device_records_delete_policy" ON public.device_records
+  FOR DELETE TO authenticated
+  USING (user_id = auth.uid() OR public.is_teacher());
+
 -- 10.5 Programs policies
 DROP POLICY IF EXISTS "programs_select" ON public.programs;
 CREATE POLICY "programs_select" ON public.programs FOR SELECT TO authenticated USING (public.is_approved());
@@ -355,6 +403,69 @@ DROP POLICY IF EXISTS "music_storage_delete" ON storage.objects;
 CREATE POLICY "music_storage_delete" ON storage.objects
   FOR DELETE TO authenticated
   USING (bucket_id IN ('music-library', 'program-audio') AND (public.is_teacher() OR owner = auth.uid()));
+
+-- ==============================================================================
+-- 10.8 RPC FUNCTIONS
+-- ==============================================================================
+-- Record or Update Device
+CREATE OR REPLACE FUNCTION public.record_device(
+  p_device_id TEXT,
+  p_device_name TEXT,
+  p_user_agent TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_device_id TEXT;
+  v_device_name TEXT;
+  v_user_agent TEXT;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Caller must be authenticated';
+  END IF;
+
+  IF NOT public.is_approved() THEN
+    RAISE EXCEPTION 'Caller account must be approved';
+  END IF;
+
+  v_device_id := left(NULLIF(trim(COALESCE(p_device_id, '')), ''), 255);
+  IF v_device_id IS NULL THEN
+    RAISE EXCEPTION 'p_device_id is required';
+  END IF;
+
+  v_device_name := left(NULLIF(trim(COALESCE(p_device_name, '')), ''), 255);
+  v_user_agent := left(NULLIF(trim(COALESCE(p_user_agent, '')), ''), 512);
+
+  INSERT INTO public.device_records (
+    user_id,
+    device_id,
+    device_name,
+    user_agent,
+    is_active,
+    last_active_at,
+    created_at
+  ) VALUES (
+    auth.uid(),
+    v_device_id,
+    v_device_name,
+    v_user_agent,
+    true,
+    now(),
+    now()
+  )
+  ON CONFLICT (user_id, device_id)
+  DO UPDATE SET
+    device_name = COALESCE(EXCLUDED.device_name, public.device_records.device_name),
+    user_agent = COALESCE(EXCLUDED.user_agent, public.device_records.user_agent),
+    is_active = true,
+    last_active_at = now();
+
+  RETURN jsonb_build_object('success', true);
+END;
+$$;
 
 -- ==============================================================================
 -- 11. SEED DEFAULT DATA: TEACHER (veda), STUDENT (sk), AND AALOKAYE SONG
@@ -442,3 +553,7 @@ GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL ROUTINES IN SCHEMA public TO anon, authenticated, service_role;
+
+-- Restrict record_device strictly to authenticated approved callers (applied after global GRANTs)
+REVOKE ALL ON FUNCTION public.record_device(TEXT, TEXT, TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.record_device(TEXT, TEXT, TEXT) TO authenticated;

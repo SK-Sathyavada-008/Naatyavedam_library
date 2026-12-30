@@ -73,6 +73,7 @@ export interface LibraryPageProps {
   onDismissInstallBanner?: () => void;
   onRemoveOfflineDownload?: (songId: string) => Promise<void>;
   onBulkRemoveOffline?: (songIds: string[]) => Promise<{ count: number; skipped: number }>;
+  onRetryUploadSong?: (song: Song) => Promise<void>;
 }
 
 export const LibraryPage: React.FC<LibraryPageProps> = ({
@@ -105,6 +106,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onDismissInstallBanner,
   onRemoveOfflineDownload,
   onBulkRemoveOffline,
+  onRetryUploadSong,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterFavoritesOnly, setFilterFavoritesOnly] = useState(false);
@@ -283,6 +285,17 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const totalUndownloadedBytes = useMemo(() => {
     return undownloadedSongs.reduce((acc, s) => acc + (s.fileSize || 0), 0);
   }, [undownloadedSongs]);
+
+  const unsyncedLocalCount = useMemo(() => {
+    return songs.filter(
+      (s) =>
+        !s.isDeleted &&
+        s.isLocalAvailable &&
+        (s.syncStatus === 'local_only' || s.syncStatus === 'pending_upload')
+    ).length;
+  }, [songs]);
+
+  const effectivePendingCount = Math.max(syncState?.pendingCount || 0, unsyncedLocalCount);
 
   const [isDownloadAllModalOpen, setIsDownloadAllModalOpen] = useState(false);
 
@@ -542,7 +555,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           <div className="flex items-start gap-2">
             <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
             <div>
-              <strong className="font-semibold">Some files could not be imported:</strong>
+              <strong className="font-semibold">Some files need attention:</strong>
               <ul className="list-disc pl-4 mt-1 space-y-0.5">
                 {importFailures.map((f, i) => (
                   <li key={i}>
@@ -571,7 +584,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             <WifiOff className="w-4 h-4 text-amber-700 flex-shrink-0" />
             <span>
               <strong>Offline Mode:</strong> Playing from your saved library.
-              {(syncState?.pendingCount || 0) > 0 && ` (${syncState?.pendingCount} changes waiting to sync)`}
+              {effectivePendingCount > 0 && ` (${effectivePendingCount} changes waiting to sync)`}
             </span>
           </div>
           <Badge variant="neutral" size="sm">Offline</Badge>
@@ -583,11 +596,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             <span>Synchronizing repertoire with cloud...</span>
           </div>
         </div>
-      ) : onManualSync && (syncState?.pendingCount || 0) > 0 ? (
+      ) : onManualSync && effectivePendingCount > 0 ? (
         <div className="mb-3 px-3.5 py-2 rounded-xl bg-sage-light/40 border border-sage/20 text-xs text-charcoal flex items-center justify-between gap-2 shadow-subtle">
           <span className="flex items-center gap-1.5 text-xs text-charcoal-muted">
             <Cloud className="w-4 h-4 text-sage" />
-            <span>{syncState?.pendingCount} change(s) pending synchronization</span>
+            <span>{effectivePendingCount} change(s) pending synchronization</span>
           </span>
           <Button variant="secondary" size="sm" onClick={onManualSync} className="h-7 text-xs flex items-center gap-1">
             <RefreshCw className="w-3 h-3 text-sage" />
@@ -810,14 +823,26 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       {/* Availability & Sync Badges */}
                       {song.syncStatus === 'local_only' && !isThisPlaying && (
                         <span
-                          title="Saved on this device only. Tap 'Sync Now' in Settings to upload to cloud."
+                          title="Saved on this device only. Open the song menu or tap 'Sync Now' to upload."
                           className="flex items-center text-[10px] text-amber-800 font-semibold bg-amber-50 px-1.5 py-0.5 rounded-full ring-1 ring-amber-200 flex-shrink-0"
                         >
                           Device Only
                         </span>
                       )}
 
-                      {song.isLocalAvailable && song.syncStatus !== 'local_only' && !isThisPlaying && (
+                      {song.syncStatus === 'pending_upload' && !isThisPlaying && (
+                        <span
+                          title="Saved on this device and waiting to upload to cloud. Tap 'Sync Now' to retry."
+                          className="flex items-center text-[10px] text-amber-800 font-semibold bg-amber-50 px-1.5 py-0.5 rounded-full ring-1 ring-amber-200 flex-shrink-0"
+                        >
+                          Pending Upload
+                        </span>
+                      )}
+
+                      {song.isLocalAvailable &&
+                        song.syncStatus !== 'local_only' &&
+                        song.syncStatus !== 'pending_upload' &&
+                        !isThisPlaying && (
                         <span title="Saved on device for offline practice">
                           <CheckCircle className="w-3.5 h-3.5 text-sage flex-shrink-0" />
                         </span>
@@ -954,6 +979,28 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
               <Play className="w-4 h-4 text-sage" />
               <span>Play Track</span>
             </button>
+
+            {onRetryUploadSong &&
+              selectedSongForMenu.isLocalAvailable &&
+              (selectedSongForMenu.syncStatus === 'local_only' ||
+                selectedSongForMenu.syncStatus === 'pending_upload') && (
+                <button
+                  onClick={async () => {
+                    const song = selectedSongForMenu;
+                    setSelectedSongForMenu(null);
+                    await onRetryUploadSong(song);
+                  }}
+                  className="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-sage-light/50 text-left text-sm font-medium text-sage-hover transition-colors"
+                >
+                  <Cloud className="w-4 h-4 text-sage flex-shrink-0" />
+                  <div className="min-w-0">
+                    <span className="block font-medium">Upload to Cloud / Retry</span>
+                    <span className="text-[11px] text-charcoal-muted block">
+                      Back up this local recording to the shared library
+                    </span>
+                  </div>
+                </button>
+              )}
 
             {onDownloadSong && !selectedSongForMenu.isLocalAvailable && (
               <button

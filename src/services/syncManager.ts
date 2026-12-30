@@ -13,7 +13,6 @@ import {
   getPendingOperations,
   deletePendingOperation,
   savePendingOperation,
-  getPendingOperationsCount,
   updateDownloadProgress,
   getAppSetting,
   setAppSetting,
@@ -25,7 +24,12 @@ import {
   cloudRestoreSong,
   syncFavoriteToCloud,
 } from './cloudLibrary';
-import { isValidUUID } from '../utils';
+import { isValidUUID, getUploadPendingOpId } from '../utils';
+import {
+  computePendingSyncCount,
+  createUserSyncMutex,
+  groupAndDeduplicateUploadOps,
+} from './uploadHelpers';
 
 const STORAGE_BUCKET = 'music-library';
 const CHECKPOINT_SETTING_KEY = 'lastSyncCheckpoint';
@@ -64,6 +68,28 @@ export function getSyncState(): SyncState {
 }
 
 /**
+ * Count all pending sync work without double-counting:
+ * - all non-UPLOAD pending operations
+ * - unique songIds across UPLOAD pending ops and active local_only / pending_upload songs with local audio
+ */
+export async function getPendingSyncCount(): Promise<number> {
+  const [operations, localSongs] = await Promise.all([
+    getPendingOperations(),
+    db.songs.toArray(),
+  ]);
+  return computePendingSyncCount(operations, localSongs);
+}
+
+/**
+ * Recalculate pending sync count and publish it to subscribers.
+ */
+export async function refreshPendingSyncCount(): Promise<number> {
+  const count = await getPendingSyncCount();
+  updateSyncState({ pendingCount: count });
+  return count;
+}
+
+/**
  * Queue an operation locally when offline or before syncing.
  */
 export async function queueOfflineOperation(
@@ -71,85 +97,194 @@ export async function queueOfflineOperation(
   songId: string,
   payload: Record<string, unknown>
 ): Promise<PendingOperation> {
-  // Replace previous pending FAVORITE / PERMANENT_DELETE op for the same song so retries stay clean
+  // Use deterministic IDs for UPLOAD, FAVORITE, and PERMANENT_DELETE so retries stay deduplicated
   const deterministicId =
-    type === 'FAVORITE' || type === 'PERMANENT_DELETE'
-      ? `op_${type.toLowerCase()}_${songId}`
-      : `op_${type.toLowerCase()}_${songId}_${Date.now()}`;
+    type === 'UPLOAD'
+      ? getUploadPendingOpId(songId)
+      : type === 'FAVORITE' || type === 'PERMANENT_DELETE'
+        ? `op_${type.toLowerCase()}_${songId}`
+        : `op_${type.toLowerCase()}_${songId}_${Date.now()}`;
+
+  const existing =
+    type === 'UPLOAD' ? await db.pendingOperations.get(deterministicId) : undefined;
 
   const op: PendingOperation = {
     id: deterministicId,
     type,
     songId,
-    payload,
-    createdAt: new Date().toISOString(),
-    status: 'pending',
-    retryCount: 0,
+    payload: existing ? { ...existing.payload, ...payload } : payload,
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    lastAttempt: existing?.lastAttempt,
+    status: existing?.status === 'processing' ? 'processing' : 'pending',
+    retryCount: existing?.retryCount ?? 0,
+    error: existing?.error,
   };
 
   await savePendingOperation(op);
-  const count = await getPendingOperationsCount();
+  const count = await getPendingSyncCount();
   updateSyncState({ pendingCount: count });
   return op;
 }
 
 /**
- * Process all pending uploads in IndexedDB.
+ * Process all pending uploads in IndexedDB, reconciling any stranded local_only / pending_upload songs
+ * and deduplicating legacy op_upload_* entries by songId.
  */
 export async function drainUploadQueue(user: UserProfile): Promise<number> {
-  const operations = await getPendingOperations();
-  const uploadOps = operations.filter((op) => op.type === 'UPLOAD');
-  let successfulUploads = 0;
+  // 1. Reconcile stranded active songs with local audio blobs that lack an UPLOAD pending op
+  let operations = await getPendingOperations();
+  const existingUploadSongIds = new Set(
+    operations.filter((op) => op.type === 'UPLOAD').map((op) => op.songId)
+  );
 
-  for (const op of uploadOps) {
-    try {
-      await savePendingOperation({
-        ...op,
-        status: 'processing',
-        lastAttempt: new Date().toISOString(),
-      });
-
-      const song = await db.songs.get(op.songId);
-      if (!song) {
-        // Song no longer exists locally
-        await deletePendingOperation(op.id);
+  const localSongs = await db.songs.toArray();
+  for (const song of localSongs) {
+    if (
+      !song.isDeleted &&
+      (song.syncStatus === 'local_only' || song.syncStatus === 'pending_upload') &&
+      !existingUploadSongIds.has(song.id)
+    ) {
+      const audioBlob = await getSongAudioBlob(song.id);
+      if (!audioBlob) {
+        // Align stale isLocalAvailable flag so ghost tracks stop inflating pending counters
+        if (song.isLocalAvailable) {
+          await db.songs.update(song.id, { isLocalAvailable: false });
+        }
         continue;
       }
 
-      const audioBlob = await getSongAudioBlob(op.songId);
+      // Avoid duplicating already-seeded/already-uploaded cloud songs (e.g. pre-bundled Aalokaye)
+      if (song.syncStatus === 'local_only' && isSupabaseConfigured() && isValidUUID(song.id)) {
+        try {
+          const { data: existingCloudSong } = await supabase
+            .from('songs')
+            .select('id, song_files(storage_path, bucket_id)')
+            .eq('id', song.id)
+            .maybeSingle();
+
+          if (existingCloudSong) {
+            const files = existingCloudSong.song_files as
+              | { storage_path: string; bucket_id: string }[]
+              | undefined;
+            const primaryFile = Array.isArray(files) && files.length > 0 ? files[0] : null;
+            if (primaryFile?.storage_path) {
+              await db.songs.update(song.id, {
+                syncStatus: 'synced',
+                isLocalAvailable: true,
+                storagePath: primaryFile.storage_path,
+                bucketId: primaryFile.bucket_id || STORAGE_BUCKET,
+              });
+              continue;
+            }
+          }
+        } catch (checkErr) {
+          console.warn('[SyncManager] Cloud existence check warning:', checkErr);
+        }
+      }
+
+      await savePendingOperation({
+        id: getUploadPendingOpId(song.id),
+        type: 'UPLOAD',
+        songId: song.id,
+        payload: {
+          songId: song.id,
+          title: song.title,
+          originalFilename: song.originalFilename,
+        },
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+        retryCount: 0,
+      });
+      await db.songs.update(song.id, {
+        syncStatus: 'pending_upload',
+        isLocalAvailable: true,
+      });
+      existingUploadSongIds.add(song.id);
+    }
+  }
+
+  // 2. Group and deduplicate UPLOAD pending ops by songId (preserving max retryCount)
+  operations = await getPendingOperations();
+  const uploadGroups = groupAndDeduplicateUploadOps(operations, getUploadPendingOpId);
+
+  let successfulUploads = 0;
+
+  for (const { songId, deterministicId, primaryOp, duplicateOps, maxRetryCount } of uploadGroups) {
+    try {
+      const song = await db.songs.get(songId);
+      if (!song) {
+        // Song no longer exists locally — remove all UPLOAD ops for this songId
+        await deletePendingOperation(primaryOp.id);
+        for (const dup of duplicateOps) {
+          await deletePendingOperation(dup.id);
+        }
+        continue;
+      }
+
+      const audioBlob = await getSongAudioBlob(songId);
       if (!audioBlob) {
+        await db.songs.update(songId, { isLocalAvailable: false });
+        for (const dup of duplicateOps) {
+          await deletePendingOperation(dup.id);
+        }
         await savePendingOperation({
-          ...op,
+          ...primaryOp,
+          id: deterministicId,
           status: 'failed',
+          retryCount: maxRetryCount,
+          lastAttempt: new Date().toISOString(),
           error: 'Local audio file missing for upload',
+          payload: {
+            ...primaryOp.payload,
+            error: 'Local audio file missing for upload',
+          },
         });
         continue;
+      }
+
+      // Remove duplicate legacy ops before invoking uploadSongToCloud
+      for (const dup of duplicateOps) {
+        await deletePendingOperation(dup.id);
+      }
+
+      // Carry over maxRetryCount into deterministic op before uploading
+      if (primaryOp.id !== deterministicId || (primaryOp.retryCount || 0) < maxRetryCount) {
+        await savePendingOperation({
+          ...primaryOp,
+          id: deterministicId,
+          retryCount: maxRetryCount,
+          status: 'processing',
+          lastAttempt: new Date().toISOString(),
+        });
       }
 
       const result = await uploadSongToCloud(song, audioBlob, user);
       if (result.success) {
-        await deletePendingOperation(op.id);
+        await deletePendingOperation(primaryOp.id);
+        for (const dup of duplicateOps) {
+          await deletePendingOperation(dup.id);
+        }
+        await deletePendingOperation(deterministicId);
         successfulUploads++;
-      } else {
-        await savePendingOperation({
-          ...op,
-          status: 'failed',
-          retryCount: (op.retryCount || 0) + 1,
-          error: result.error || 'Upload failed',
-        });
       }
+      // On failure, uploadSongToCloud already persisted status: 'failed', incremented retryCount, and error
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown upload error';
-      await savePendingOperation({
-        ...op,
-        status: 'failed',
-        retryCount: (op.retryCount || 0) + 1,
-        error: msg,
-      });
+      const latest = await db.pendingOperations.get(deterministicId);
+      if (!latest || latest.status !== 'failed') {
+        await savePendingOperation({
+          ...(latest || primaryOp),
+          id: deterministicId,
+          status: 'failed',
+          lastAttempt: new Date().toISOString(),
+          retryCount: Math.max((latest || primaryOp).retryCount || 0, maxRetryCount) + 1,
+          error: msg,
+        });
+      }
     }
   }
 
-  const remaining = await getPendingOperationsCount();
+  const remaining = await getPendingSyncCount();
   updateSyncState({ pendingCount: remaining });
   return successfulUploads;
 }
@@ -244,7 +379,7 @@ export async function drainMutationQueue(user: UserProfile): Promise<number> {
     }
   }
 
-  const remaining = await getPendingOperationsCount();
+  const remaining = await getPendingSyncCount();
   updateSyncState({ pendingCount: remaining });
   return successfulMutations;
 }
@@ -400,21 +535,27 @@ export async function performIncrementalSync(user: UserProfile): Promise<number>
   return changesApplied;
 }
 
-/**
- * Full Sync Orchestrator:
- * 1. Drain pending upload queue.
- * 2. Drain pending mutations (renames, soft-deletions, restores).
- * 3. Perform incremental sync with Supabase.
- */
-export async function syncAll(user: UserProfile | null): Promise<{
+export type SyncAllResult = {
   success: boolean;
   uploadedCount: number;
   mutationsCount: number;
   changesApplied: number;
   error?: string;
-}> {
+};
+
+const runSyncForUser = createUserSyncMutex<SyncAllResult>();
+
+/**
+ * Full Sync Orchestrator:
+ * 1. Drain pending upload queue (including stranded local songs).
+ * 2. Drain pending mutations (renames, soft-deletions, restores).
+ * 3. Perform incremental sync with Supabase.
+ * Guarded by a user-keyed mutex so same-user calls share one run and
+ * user-switch calls wait before running a fresh sync for the new user.
+ */
+export async function syncAll(user: UserProfile | null): Promise<SyncAllResult> {
   if (!user || user.status !== 'APPROVED' || !isSupabaseConfigured() || !navigator.onLine) {
-    const count = await getPendingOperationsCount();
+    const count = await getPendingSyncCount();
     updateSyncState({ isSyncing: false, pendingCount: count });
     return {
       success: false,
@@ -425,47 +566,49 @@ export async function syncAll(user: UserProfile | null): Promise<{
     };
   }
 
-  updateSyncState({ isSyncing: true, error: null });
+  return runSyncForUser(user.id, async (): Promise<SyncAllResult> => {
+    updateSyncState({ isSyncing: true, error: null });
 
-  try {
-    const uploadedCount = await drainUploadQueue(user);
-    const mutationsCount = await drainMutationQueue(user);
-    const changesApplied = await performIncrementalSync(user);
+    try {
+      const uploadedCount = await drainUploadQueue(user);
+      const mutationsCount = await drainMutationQueue(user);
+      const changesApplied = await performIncrementalSync(user);
 
-    const now = new Date().toISOString();
-    const remaining = await getPendingOperationsCount();
+      const now = new Date().toISOString();
+      const remaining = await getPendingSyncCount();
 
-    updateSyncState({
-      isSyncing: false,
-      pendingCount: remaining,
-      lastSyncTime: now,
-      error: null,
-    });
+      updateSyncState({
+        isSyncing: false,
+        pendingCount: remaining,
+        lastSyncTime: now,
+        error: null,
+      });
 
-    return {
-      success: true,
-      uploadedCount,
-      mutationsCount,
-      changesApplied,
-    };
-  } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : 'Sync failed';
-    const remaining = await getPendingOperationsCount();
+      return {
+        success: true,
+        uploadedCount,
+        mutationsCount,
+        changesApplied,
+      };
+    } catch (err: unknown) {
+      const errorMsg = err instanceof Error ? err.message : 'Sync failed';
+      const remaining = await getPendingSyncCount();
 
-    updateSyncState({
-      isSyncing: false,
-      pendingCount: remaining,
-      error: errorMsg,
-    });
+      updateSyncState({
+        isSyncing: false,
+        pendingCount: remaining,
+        error: errorMsg,
+      });
 
-    return {
-      success: false,
-      uploadedCount: 0,
-      mutationsCount: 0,
-      changesApplied: 0,
-      error: errorMsg,
-    };
-  }
+      return {
+        success: false,
+        uploadedCount: 0,
+        mutationsCount: 0,
+        changesApplied: 0,
+        error: errorMsg,
+      };
+    }
+  });
 }
 
 /**

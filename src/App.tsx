@@ -12,6 +12,7 @@ import { ActivityPage } from './pages/ActivityPage';
 import { PendingApprovalPage } from './pages/PendingApprovalPage';
 import { AppView, Song, UserProfile, ActivityLogEntry } from './types';
 import {
+  db,
   getLocalSongs,
   getRecoveryBinSongs,
   toggleSongFavorite,
@@ -50,6 +51,7 @@ import {
   queueOfflineOperation,
   subscribeToSyncState,
   getSyncState,
+  refreshPendingSyncCount,
 } from './services/syncManager';
 import { importAudioFiles } from './services/audioImporter';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
@@ -83,6 +85,7 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [revocationMessage, setRevocationMessage] = useState<string | null>(null);
   const isInitializedRef = useRef<boolean>(false);
+  const retryingSongIdsRef = useRef<Set<string>>(new Set());
 
   const navigateTo = useCallback((newView: AppView) => {
     setCurrentView(newView);
@@ -320,6 +323,7 @@ export const App: React.FC = () => {
 
       // 5. Load songs from local storage & cloud
       await refreshLibraryFromDB(isSessionValid ? savedUser : null);
+      await refreshPendingSyncCount();
       setIsDbInitialized(true);
     }
     init();
@@ -334,6 +338,7 @@ export const App: React.FC = () => {
       setIsOnline(true);
       if (user && user.status === 'APPROVED') {
         await checkLiveSession(user);
+        await refreshLibraryFromDB(user);
         await syncAll(user);
         await refreshLibraryFromDB(user);
       }
@@ -347,6 +352,7 @@ export const App: React.FC = () => {
         if (now - lastSyncTime > SYNC_THROTTLE_MS) {
           lastSyncTime = now;
           await checkLiveSession(user);
+          await refreshLibraryFromDB(user);
           await syncAll(user);
           await refreshLibraryFromDB(user);
         }
@@ -383,6 +389,8 @@ export const App: React.FC = () => {
     setUser(null);
     await setAppSetting('currentUser', null);
     setRevocationMessage(null);
+    setImportFailures([]);
+    await refreshPendingSyncCount();
     player.pause();
     navigateTo('welcome');
   };
@@ -394,39 +402,152 @@ export const App: React.FC = () => {
       setImportProgress({ current, total, currentFileName: fileName });
     });
 
-    setImportProgress(null);
+    const failures: { fileName: string; reason: string }[] = [...result.failures];
 
-    if (result.failures.length > 0) {
-      setImportFailures(result.failures);
-    }
-
-    if (result.importedSongs.length > 0) {
-      // 1. Process imported songs: if online, upload; if offline, queue persistent upload
-      if (user && user.status === 'APPROVED') {
-        if (navigator.onLine) {
-          for (const s of result.importedSongs) {
-            const blob = await getSongAudioBlob(s.id);
-            if (blob) {
-              await uploadSongToCloud(s, blob, user);
-            }
-          }
-        } else {
-          // Queue offline uploads so they automatically sync upon reconnection
+    try {
+      if (result.importedSongs.length > 0) {
+        if (user && user.status === 'APPROVED') {
+          // 1. Write-ahead queue EVERY imported song BEFORE checking online status or uploading
           for (const s of result.importedSongs) {
             await queueOfflineOperation('UPLOAD', s.id, {
+              songId: s.id,
               title: s.title,
               originalFilename: s.originalFilename,
             });
+            await db.songs.update(s.id, { syncStatus: 'pending_upload' });
+          }
+
+          // 2. If online, attempt immediate upload while keeping progress modal visible
+          if (navigator.onLine) {
+            for (let i = 0; i < result.importedSongs.length; i++) {
+              const s = result.importedSongs[i];
+              setImportProgress({
+                current: i + 1,
+                total: result.importedSongs.length,
+                currentFileName: `Uploading "${s.title}" to cloud...`,
+              });
+
+              const blob = await getSongAudioBlob(s.id);
+              if (!blob) {
+                failures.push({
+                  fileName: s.originalFilename,
+                  reason:
+                    'Local audio file could not be read for cloud upload (Saved on device — will retry on Sync)',
+                });
+                continue;
+              }
+
+              const uploadRes = await uploadSongToCloud(s, blob, user);
+              if (!uploadRes.success) {
+                failures.push({
+                  fileName: s.originalFilename,
+                  reason: `${uploadRes.error || 'Cloud upload failed'} (Saved on device — will retry on Sync)`,
+                });
+              }
+            }
           }
         }
+
+        await refreshPendingSyncCount();
+        await refreshLibraryFromDB();
+
+        // If nothing is playing, load first imported song
+        if (!player.currentSong) {
+          player.playSong(result.importedSongs[0]);
+        }
+      }
+    } finally {
+      setImportProgress(null);
+      if (failures.length > 0) {
+        setImportFailures(failures);
+      }
+    }
+  };
+
+  // Retry or initiate cloud upload for a single local_only / pending_upload song
+  const handleRetryUploadSong = async (song: Song) => {
+    if (retryingSongIdsRef.current.has(song.id)) {
+      return;
+    }
+    retryingSongIdsRef.current.add(song.id);
+
+    try {
+      if (!user || user.status !== 'APPROVED') {
+        setImportFailures((prev) => [
+          ...prev.filter((f) => f.fileName !== song.originalFilename),
+          {
+            fileName: song.originalFilename,
+            reason: 'Your account must be approved to upload songs to the cloud.',
+          },
+        ]);
+        return;
       }
 
-      await refreshLibraryFromDB();
-
-      // If nothing is playing, load first imported song
-      if (!player.currentSong) {
-        player.playSong(result.importedSongs[0]);
+      if (!navigator.onLine) {
+        setImportFailures((prev) => [
+          ...prev.filter((f) => f.fileName !== song.originalFilename),
+          {
+            fileName: song.originalFilename,
+            reason: 'You are currently offline. Connect to the internet and tap Sync Now.',
+          },
+        ]);
+        return;
       }
+
+      const blob = await getSongAudioBlob(song.id);
+      if (!blob) {
+        await db.songs.update(song.id, { isLocalAvailable: false });
+        setImportFailures((prev) => [
+          ...prev.filter((f) => f.fileName !== song.originalFilename),
+          {
+            fileName: song.originalFilename,
+            reason: 'Local audio file is missing on this device.',
+          },
+        ]);
+        await refreshPendingSyncCount();
+        await refreshLibraryFromDB(user);
+        return;
+      }
+
+      await queueOfflineOperation('UPLOAD', song.id, {
+        songId: song.id,
+        title: song.title,
+        originalFilename: song.originalFilename,
+      });
+      await db.songs.update(song.id, { syncStatus: 'pending_upload' });
+
+      setImportProgress({
+        current: 1,
+        total: 1,
+        currentFileName: `Uploading "${song.title}" to cloud...`,
+      });
+
+      const uploadRes = await uploadSongToCloud(song, blob, user);
+      if (uploadRes.success) {
+        setImportFailures((prev) => prev.filter((f) => f.fileName !== song.originalFilename));
+      } else {
+        setImportFailures((prev) => [
+          ...prev.filter((f) => f.fileName !== song.originalFilename),
+          {
+            fileName: song.originalFilename,
+            reason: `${uploadRes.error || 'Cloud upload failed'} (Saved on device — will retry on Sync)`,
+          },
+        ]);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cloud upload failed';
+      setImportFailures((prev) => [
+        ...prev.filter((f) => f.fileName !== song.originalFilename),
+        {
+          fileName: song.originalFilename,
+          reason: `${msg} (Saved on device — will retry on Sync)`,
+        },
+      ]);
+    } finally {
+      retryingSongIdsRef.current.delete(song.id);
+      setImportProgress(null);
+      await refreshPendingSyncCount();
+      await refreshLibraryFromDB(user);
     }
   };
 
@@ -440,76 +561,102 @@ export const App: React.FC = () => {
       currentFileName: 'Importing shared audio tracks...',
     });
 
+    const shareFailures: { fileName: string; reason: string }[] = [];
+
     try {
       for (let i = 0; i < itemsWithMetadata.length; i++) {
         const item = itemsWithMetadata[i];
-        setImportProgress({
-          current: i + 1,
-          total: itemsWithMetadata.length,
-          currentFileName: item.title,
-        });
+        const fallbackFilename =
+          item.file instanceof File
+            ? item.file.name
+            : `${item.title.replace(/[^a-zA-Z0-9_-]/g, '_')}.mp3`;
 
-        const duration = await extractAudioDuration(item.file).catch(() => null);
-        const songId = generateUUID();
+        try {
+          setImportProgress({
+            current: i + 1,
+            total: itemsWithMetadata.length,
+            currentFileName: item.title,
+          });
 
-        const newSong: Song = {
-          id: songId,
-          title: item.title,
-          originalFilename: item.file instanceof File ? item.file.name : `${item.title.replace(/[^a-zA-Z0-9_-]/g, '_')}.mp3`,
-          fileType: item.file.type || 'audio/mpeg',
-          fileSize: item.file.size,
-          duration: duration || null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          isFavorite: false,
-          isLocalAvailable: true,
-          syncStatus: 'local_only',
-          ragam: 'Various',
-          talam: 'Adi (8 beats)',
-          composer: user?.fullName ? `Shared by ${user.fullName}` : 'Shared Audio',
-          category: item.category,
-          isDeleted: false,
-          uploadedBy: user?.id,
-          uploadedByName: user?.fullName || user?.username || 'member',
-        };
+          const duration = await extractAudioDuration(item.file).catch(() => null);
+          const songId = generateUUID();
 
-        // 1. Save locally in IndexedDB first
-        await saveSongWithBlob(newSong, item.file);
+          const newSong: Song = {
+            id: songId,
+            title: item.title,
+            originalFilename: fallbackFilename,
+            fileType: item.file.type || 'audio/mpeg',
+            fileSize: item.file.size,
+            duration: duration || null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            isFavorite: false,
+            isLocalAvailable: true,
+            syncStatus: 'local_only',
+            ragam: 'Various',
+            talam: 'Adi (8 beats)',
+            composer: user?.fullName ? `Shared by ${user.fullName}` : 'Shared Audio',
+            category: item.category,
+            isDeleted: false,
+            uploadedBy: user?.id,
+            uploadedByName: user?.fullName || user?.username || 'member',
+          };
 
-        // 2. If online and approved, upload to Supabase or queue offline operation
-        if (navigator.onLine && user && user.status === 'APPROVED') {
-          try {
-            const uploadRes = await uploadSongToCloud(newSong, item.file, user);
-            if (!uploadRes.success) {
-              await queueOfflineOperation('UPLOAD', newSong.id, {
-                title: newSong.title,
-                category: newSong.category,
-              });
-            }
-          } catch {
+          // 1. Save locally in IndexedDB first
+          await saveSongWithBlob(newSong, item.file);
+
+          // 2. Write-ahead queue UPLOAD op BEFORE checking online status or calling uploadSongToCloud
+          if (user && user.status === 'APPROVED') {
             await queueOfflineOperation('UPLOAD', newSong.id, {
+              songId: newSong.id,
               title: newSong.title,
+              originalFilename: newSong.originalFilename,
               category: newSong.category,
             });
+            await db.songs.update(newSong.id, { syncStatus: 'pending_upload' });
+
+            if (navigator.onLine) {
+              setImportProgress({
+                current: i + 1,
+                total: itemsWithMetadata.length,
+                currentFileName: `Uploading "${newSong.title}" to cloud...`,
+              });
+              try {
+                const uploadRes = await uploadSongToCloud(newSong, item.file, user);
+                if (!uploadRes.success) {
+                  shareFailures.push({
+                    fileName: newSong.originalFilename,
+                    reason: `${uploadRes.error || 'Cloud upload failed'} (Saved on device — will retry on Sync)`,
+                  });
+                }
+              } catch (uploadErr) {
+                const msg = uploadErr instanceof Error ? uploadErr.message : 'Cloud upload failed';
+                shareFailures.push({
+                  fileName: newSong.originalFilename,
+                  reason: `${msg} (Saved on device — will retry on Sync)`,
+                });
+              }
+            }
           }
-        } else if (user && user.status === 'APPROVED') {
-          await queueOfflineOperation('UPLOAD', newSong.id, {
-            title: newSong.title,
-            category: newSong.category,
-          });
+        } catch (itemErr) {
+          console.error('Failed to import shared audio item:', itemErr);
+          const msg = itemErr instanceof Error ? itemErr.message : 'Failed to import shared audio';
+          shareFailures.push({ fileName: fallbackFilename, reason: msg });
         }
       }
 
-      // 3. Clear temporary incoming share IndexedDB store
+      // 3. Clear temporary incoming share store even if one item failed
       await clearAllSharedFiles();
       setIncomingSharedFiles([]);
 
-      // 4. Refresh library state
+      // 4. Refresh pending count & library state
+      await refreshPendingSyncCount();
       await refreshLibraryFromDB(user);
-    } catch (err) {
-      console.error('Failed to import shared audio tracks:', err);
     } finally {
       setImportProgress(null);
+      if (shareFailures.length > 0) {
+        setImportFailures((prev) => [...prev, ...shareFailures]);
+      }
     }
   };
 
@@ -872,6 +1019,7 @@ export const App: React.FC = () => {
             isStandalone={pwaInstall.isInstalled}
             songs={songs}
             syncState={syncState}
+            isOnline={isOnline}
             onManualSync={handleManualSync}
             onNavigate={navigateTo}
             onLibraryRestored={() => refreshLibraryFromDB(user)}
@@ -922,6 +1070,7 @@ export const App: React.FC = () => {
             onDismissInstallBanner={pwaInstall.dismissInstall}
             onRemoveOfflineDownload={handleRemoveOfflineDownload}
             onBulkRemoveOffline={handleBulkRemoveOffline}
+            onRetryUploadSong={handleRetryUploadSong}
           />
         );
     }

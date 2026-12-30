@@ -50,3 +50,7 @@ export function generateUUID(): string {
   });
 }
 
+export function getUploadPendingOpId(songId: string): string {
+  return `upload_${songId}`;
+}
+
